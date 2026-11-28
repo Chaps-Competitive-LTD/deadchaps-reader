@@ -1323,6 +1323,63 @@ fn game_end_of(before: Option<u32>, state: u32, winner: Option<u8>, match_id: Op
     }
 }
 
+/// The rules object's own match id (`m_unMatchID`) at `at`, when it reads as
+/// one.
+fn read_match_id(game: &GameProcess, at: usize) -> Option<u64> {
+    let mut b = [0_u8; super::rules::MATCH_ID_BYTES];
+    (game.read(at + super::rules::MATCH_ID_AT, &mut b) == b.len())
+        .then(|| super::rules::parse_match_id(&b))
+        .flatten()
+}
+
+/// The match the rules object names, from its id as just `read`: only while
+/// the rules say a match is being played (`state` 7), and never an id below
+/// the newest the console named. Match ids only rise, so a lower one is an
+/// old object's.
+fn rules_match(state: u32, read: Option<u64>, console: Option<u64>) -> Option<u64> {
+    read.filter(|id| state == STATE_IN_PROGRESS && console.is_none_or(|named| *id >= named))
+}
+
+/// The rules object's match once it is being played or over: its id as read
+/// now (`fresh`), unless that is below the console's last name, else the id
+/// it gave while in progress (`named`). The fresh read comes first because
+/// the object in front of us can be another match's than the one last seen in
+/// progress, when the rules were lost for a while in between.
+fn rules_match_now(fresh: Option<u64>, named: Option<u64>, console: Option<u64>) -> Option<u64> {
+    fresh.filter(|id| console.is_none_or(|c| *id >= c)).or(named)
+}
+
+/// The match a game end belongs to, and whether that is sure enough to list
+/// it. The rules object's own id is the match (`rules`, read while it was
+/// played). Without it the console's last name stands in, as before, but the
+/// console names only some matches: its last name is this match only when it
+/// is newer than every match already seen over (`over`). On 27 Nov 2026 a
+/// player's log ended match 144601893, which the console never named, as
+/// 144579658, the match before.
+fn ending_by_rules(rules: Option<u64>, console: Option<u64>, over: Option<u64>) -> Option<(u64, bool)> {
+    rules
+        .map(|id| (id, true))
+        .or(console.map(|id| (id, over < Some(id))))
+}
+
+/// The row for a match the game itself just ended (`end`), when our player
+/// was playing it: on one of the two teams, in a seat. `us` is our player as
+/// read at the end. The winner is the rules object's, so the row says whether
+/// we won, which an end line's row cannot.
+fn ended_by_game(
+    end: GameEnd,
+    us: Option<&MatchPlayer>,
+    now: u64,
+    account_id: Option<u32>,
+    modes: Option<(u32, u32)>,
+) -> Option<EndedMatch> {
+    let us = us.filter(|p| p.slot > 0 && matches!(p.team, 2 | 3))?;
+    Some(EndedMatch {
+        won: Some(us.team == end.winner),
+        ..ended_match(MatchEnd { lobby_id: 0, match_id: end.match_id }, Some(us), now, account_id, modes)
+    })
+}
+
 /// The ban list at the rules object `at`, when it reads as one.
 fn read_bans(game: &GameProcess, at: usize) -> Option<Vec<u32>> {
     let mut head = [0_u8; super::rules::BANS_BYTES];
@@ -1706,6 +1763,12 @@ fn run(
     // The same, with its lobby id: the full pass looks for that lobby's
     // object (`watch_lobby`) whether or not the view still names the match.
     let mut last_start: Option<MatchEnd> = None;
+    // The match the rules object itself named when last read in progress
+    // (`rules_match`). The console names only some matches, and a match it
+    // never names used to end with no id: not listed, not told to the site,
+    // its reply from Valve not looked for (a player's log, 28 Nov 2026: two
+    // matches played, neither in the app).
+    let mut rules_named: Option<u64> = None;
     // The match the published modes were read for. A quick read drops the
     // console's name from the view (the console piece is not kept), and that
     // used to wipe the modes with it, so the Companion never had the match's
@@ -1976,6 +2039,7 @@ fn run(
                             .map(|m| (m.match_id, m.ended_unix))
                             .chain(newest_end(&found.ends).map(|e| (e.match_id, now)))
                             .chain(last_started.map(|id| (id, now)))
+                            .chain(rules_named.map(|id| (id, now)))
                             .map(|(match_id, ended_unix)| super::salts_probe::Ending { match_id, ended_unix })
                             .collect()
                     };
@@ -2456,6 +2520,18 @@ fn run(
             // Freed or moved: the next pass finds it again.
             rules_at = None;
         }
+        // The match the rules name, re-read (8 bytes) while they say it is
+        // being played. Logged with the console's last name when it changes,
+        // so a log shows the two agree.
+        if let (Some(at), Some(r)) = (rules_at, rules_now)
+            && r.state == STATE_IN_PROGRESS
+        {
+            let named = rules_match(r.state, read_match_id(process, at), last_started);
+            if named != rules_named {
+                info!("Game memory: the rules object names match {named:?} (the console's last: {last_started:?})");
+                rules_named = named;
+            }
+        }
         // The draft's bans, read with the rules (a few bytes) and kept per
         // match.
         if let Some(bans) = rules_at.filter(|_| rules_now.is_some()).and_then(|at| read_bans(process, at))
@@ -2463,7 +2539,14 @@ fn run(
         {
             let (match_id, held) = {
                 let view = lock(&shared.view);
-                (view.match_started.map(|m| m.match_id).or(last_started), view.match_bans.clone())
+                // The rules' own match once it is being played and after (the
+                // id was read from this object in progress); before that, and
+                // without it, the console's, as before.
+                let rules = rules_named.filter(|_| rules_now.is_some_and(|r| r.state >= STATE_IN_PROGRESS));
+                (
+                    rules.or(view.match_started.map(|m| m.match_id)).or(last_started),
+                    view.match_bans.clone(),
+                )
             };
             if let Some(match_id) = match_id
                 && held.as_ref() != Some(&(match_id, bans.clone()))
@@ -2513,7 +2596,8 @@ fn run(
                     .then(|| {
                         ending_match(
                             view.match_started.map(|m| m.match_id),
-                            last_started,
+                            // or the match the rules named, when the console did not
+                            last_started.max(rules_named),
                             view.last_match_end.map(|m| m.match_id),
                         )
                     })
@@ -2624,11 +2708,24 @@ fn run(
         if let Some(r) = rules_now {
             let now = (r.state, r.winner);
             if game_state_seen != Some(now) {
-                let (match_id, us) = {
+                // The match: the rules' own once it is being played and
+                // after, else the console's last name, which is only surely
+                // this match when newer than every match already over.
+                let rules_id = (r.state >= STATE_IN_PROGRESS)
+                    .then(|| rules_match_now(rules_at.and_then(|at| read_match_id(process, at)), rules_named, last_started))
+                    .flatten();
+                let (match_id, sure, us, modes) = {
                     let view = lock(&shared.view);
-                    (
+                    let ending = ending_by_rules(
+                        rules_id,
                         view.match_started.map(|m| m.match_id).or(last_started),
+                        match_over_id(&view),
+                    );
+                    (
+                        ending.map(|(id, _)| id),
+                        ending.is_some_and(|(_, sure)| sure),
                         match_players.iter().find(|p| p.is_us).map(|p| (p.team, p.slot)),
+                        view.match_modes,
                     )
                 };
                 info!(
@@ -2641,7 +2738,36 @@ fn run(
                 );
                 if let Some(end) = game_end_of(game_state_seen.map(|s| s.0), r.state, r.winner, match_id) {
                     info!("Game memory: the game ended match {} (winner team {})", end.match_id, end.winner);
-                    publish(&|v| v.game_end = Some(end));
+                    // Listed at once when our player was playing it: the
+                    // console's end line is often never read, and a player
+                    // who closes the game with the end screen up had no row
+                    // until the site listed the match, a quarter of an hour
+                    // later or never.
+                    let row = sure
+                        .then(|| {
+                            ended_by_game(
+                                end,
+                                match_players.iter().find(|p| p.is_us).or(last_us.as_ref()),
+                                unix_now(),
+                                our_account,
+                                modes.filter(|_| modes_match == Some(end.match_id)),
+                            )
+                        })
+                        .flatten()
+                        .filter(|row| !lock(&shared.view).ended.iter().any(|m| m.match_id == row.match_id));
+                    publish(&|v| {
+                        v.game_end = Some(end);
+                        if let Some(row) = row
+                            && !v.ended.iter().any(|m| m.match_id == row.match_id)
+                        {
+                            v.ended.insert(0, row);
+                            v.ended.truncate(KEEP_ENDED);
+                            crate::store::save(ended_path, &v.ended);
+                        }
+                    });
+                    if row.is_some() {
+                        info!("Game memory: match {} listed as played, from the game's own end", end.match_id);
+                    }
                     // Valve's reply for the match comes in the next minute
                     // or so: look for it now, not when the lobby empties or
                     // the schedule comes round (that took 2 minutes).
@@ -2722,7 +2848,11 @@ fn run(
                 // The modes as the lobby object held them: the publish below
                 // forgets them with the match, so they are read first.
                 let modes = lock(&shared.view).match_modes;
-                if ours_to_list(last_us.as_ref()) {
+                if lock(&shared.view).ended.iter().any(|m| m.match_id == e.match_id) {
+                    // Already listed from the game's own end, with our
+                    // player as read then: by now they may be back in the
+                    // hideout, which read as a match watched.
+                } else if ours_to_list(last_us.as_ref()) {
                     just_ended = Some(ended_match(e, last_us.as_ref(), unix_now(), our_account, modes));
                 } else {
                     info!("Game memory: match {} was watched, not played: not listed", e.match_id);
@@ -3443,6 +3573,79 @@ mod tests {
         assert_eq!(game_end_of(Some(7), 8, None, Some(1)), None, "no winner");
         assert_eq!(game_end_of(Some(7), 8, Some(2), None), None, "no match id");
         assert_eq!(game_end_of(Some(6), 7, None, Some(1)), None, "a match starting");
+    }
+
+    /// A player's log, 28 Nov 2026: two matches played and neither in the
+    /// app. The console never named the first, and named the second without
+    /// its end line ever being read.
+    #[test]
+    fn the_rules_object_names_the_match_the_console_did_not() {
+        // While the match is played, whatever the console says or does not.
+        assert_eq!(rules_match(STATE_IN_PROGRESS, Some(145_106_100), None), Some(145_106_100));
+        assert_eq!(rules_match(STATE_IN_PROGRESS, Some(145_267_764), Some(145_267_764)), Some(145_267_764));
+        assert_eq!(rules_match(STATE_IN_PROGRESS, Some(145_267_764), Some(145_106_100)), Some(145_267_764));
+        // Not before it starts or once it is over, not unread, and never an
+        // id below one the console has named: that is an old object's.
+        assert_eq!(rules_match(6, Some(145_106_100), None), None);
+        assert_eq!(rules_match(8, Some(145_106_100), None), None);
+        assert_eq!(rules_match(STATE_IN_PROGRESS, None, Some(145_106_100)), None);
+        assert_eq!(rules_match(STATE_IN_PROGRESS, Some(145_106_100), Some(145_267_764)), None);
+        // At the end the id as read then comes first: the object can be
+        // another match's than the one last seen in progress. An id below the
+        // console's, or none, leaves the one read in progress.
+        assert_eq!(rules_match_now(Some(145_267_764), Some(145_106_100), None), Some(145_267_764));
+        assert_eq!(rules_match_now(Some(145_267_764), None, Some(145_267_764)), Some(145_267_764));
+        assert_eq!(rules_match_now(None, Some(145_106_100), None), Some(145_106_100));
+        assert_eq!(rules_match_now(Some(144_000_000), Some(145_106_100), Some(145_106_100)), Some(145_106_100));
+        assert_eq!(rules_match_now(None, None, Some(145_106_100)), None);
+    }
+
+    #[test]
+    fn a_game_end_is_only_listed_under_an_id_that_is_surely_its_own() {
+        // The rules' own id is the match, whatever the console last named.
+        assert_eq!(ending_by_rules(Some(145_106_100), None, None), Some((145_106_100, true)));
+        assert_eq!(ending_by_rules(Some(144_601_893), Some(144_579_658), Some(144_579_658)), Some((144_601_893, true)));
+        // Without it the console's last name, sure only when newer than every
+        // match already over: the second match of the log, named at 18:22.
+        assert_eq!(ending_by_rules(None, Some(145_267_764), None), Some((145_267_764, true)));
+        assert_eq!(ending_by_rules(None, Some(145_267_764), Some(144_643_448)), Some((145_267_764, true)));
+        // 27 Nov, 16:40: the console's last name was the match before, already
+        // over. Still the end's id, as before, but not a row.
+        assert_eq!(ending_by_rules(None, Some(144_579_658), Some(144_579_658)), Some((144_579_658, false)));
+        assert_eq!(ending_by_rules(None, None, Some(144_579_658)), None);
+    }
+
+    #[test]
+    fn the_games_own_end_lists_the_match_our_player_played() {
+        let end = GameEnd { match_id: 145_267_764, winner: 2 };
+        let mut us = seated(1_000_001, 2, 6, true);
+        (us.hero_id, us.level, us.kills, us.deaths, us.assists, us.net_worth) = (76, 39, 6, 9, 14, 41_250);
+        us.hero_damage = Some(31_000);
+        assert_eq!(
+            ended_by_game(end, Some(&us), 1_795_892_586, Some(1_000_001), Some((4, 1))),
+            Some(EndedMatch {
+                match_id: 145_267_764,
+                ended_unix: 1_795_892_586,
+                hero_id: 76,
+                kills: 6,
+                deaths: 9,
+                assists: 14,
+                net_worth: 41_250,
+                level: 39,
+                damage: Some(31_000),
+                won: Some(true),
+                account_id: Some(1_000_001),
+                modes: Some((4, 1)),
+            })
+        );
+        // The other team won.
+        let lost = ended_by_game(GameEnd { winner: 3, ..end }, Some(&us), 1, None, None).expect("played");
+        assert_eq!(lost.won, Some(false));
+        // Watched from the spectators' team, back in the hideout's seat, or
+        // not read at all: not ours to list.
+        assert_eq!(ended_by_game(end, Some(&seated(1_000_001, SPECTATORS, 0, true)), 1, None, None), None);
+        assert_eq!(ended_by_game(end, Some(&seated(1_000_001, 2, 0, true)), 1, None, None), None);
+        assert_eq!(ended_by_game(end, None, 1, None, None), None);
     }
 
     /// Team 2's credits alone start the timer as team 3's do; credits split

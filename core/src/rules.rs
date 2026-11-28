@@ -85,6 +85,14 @@ const PAUSE_TEAM: usize = 0x00;
 const CLOCK_TICK: usize = 0x04;
 const CLOCK_VALUE: usize = 0x08;
 const RESUME_AT: usize = 0x24;
+/// `m_unMatchID`, the match these rules belong to, 0x8C past the clock block.
+/// From the game's own client schema records of client 6883, where it sits
+/// between `m_bGGMarkAsNotScored` (0xA074) and `m_sGameplayExperiment`
+/// (0xA080). The console's line naming a match leaves memory within minutes
+/// and many matches are played without it ever being read; this stays for as
+/// long as the object does. Read separately, like the clock.
+pub const MATCH_ID_AT: usize = 0xA078;
+pub const MATCH_ID_BYTES: usize = 8;
 const TICKS_PER_SECOND: f32 = 64.0;
 /// The pre-game countdown starts the clock below zero.
 const MIN_CLOCK: f32 = -300.0;
@@ -156,6 +164,14 @@ pub fn parse_clock(tail: &[u8]) -> Option<Clock> {
         value,
         game_time,
     })
+}
+
+/// The match id from the [`MATCH_ID_BYTES`] at [`MATCH_ID_AT`], when it reads
+/// as one. Zero (no match: the field is unset) and anything a game patch
+/// leaves there instead (a pointer, a float) read as None.
+pub fn parse_match_id(bytes: &[u8]) -> Option<u64> {
+    let id = u64::from_le_bytes(bytes.get(..MATCH_ID_BYTES)?.try_into().ok()?);
+    (super::MIN_MATCH_ID..super::MAX_MATCH_ID).contains(&id).then_some(id)
 }
 
 /// The match clock at game time `now`: the game's own when it reads true,
@@ -321,6 +337,18 @@ mod misses_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_match_id_reads_only_when_it_is_one() {
+        assert_eq!(parse_match_id(&145_267_764_u64.to_le_bytes()), Some(145_267_764));
+        assert_eq!(parse_match_id(&0_u64.to_le_bytes()), None, "no match: the field is unset");
+        assert_eq!(parse_match_id(&0x0000_0266_080b_46f8_u64.to_le_bytes()), None, "a pointer");
+        let mut floats = [0_u8; MATCH_ID_BYTES];
+        floats[..4].copy_from_slice(&0.001_f32.to_le_bytes());
+        floats[4..].copy_from_slice(&72.5_f32.to_le_bytes());
+        assert_eq!(parse_match_id(&floats), None, "two floats");
+        assert_eq!(parse_match_id(&[0x34, 0x12, 0x00]), None, "a short read");
+    }
 
     #[test]
     fn the_ban_list_reads_from_its_vector() {

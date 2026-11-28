@@ -1,5 +1,10 @@
 # DeadChaps reader
 
+## 1.0.20
+
+- A match you have just played shows in the Companion the moment it ends, with your hero, your score and whether you won. Before, many matches only appeared once DeadChaps had the match's details, a quarter of an hour later or not at all if you closed the game straight after the match.
+- The reader now reads each match's number from the game's own match rules. It used to rely on a line in the game's console that is often gone before it can be read, and a match with no number could not be listed or reported to DeadChaps when it ended.
+
 ## 1.0.19
 
 - Easier on lower-end PCs while the game loads. On a slower PC the reader now rests in proportion to how long its reading takes, so it never uses more than three quarters of one processor core, and less on the Slow setting. On most PCs nothing changes.
