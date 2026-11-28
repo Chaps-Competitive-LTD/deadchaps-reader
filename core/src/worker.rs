@@ -1020,6 +1020,149 @@ fn regions_holding(regions: &[Region], spots: &[usize]) -> Vec<Region> {
 /// for it (the metadata salt), a pass every `MIN_PASS_GAP`.
 const REPLY_FOR: Duration = Duration::from_secs(300);
 
+/// Valve's replies a pass read but could not key, kept with the matches
+/// offered as their key, so Valve can be asked again without the game.
+///
+/// A reply is keyed to a match that just ended only once Valve's CDN has the
+/// match's file under the reply's salt, and the file appears 70 to 85 s after
+/// the end. The asking used to happen only inside a pass, so a player who
+/// closed the game within a minute of the end lost the salts: on 28 Nov 2026
+/// the pass 11 s after match 145309994 ended held its reply, Valve answered
+/// 404, the game closed 19 s later, and the same address answered 200 within
+/// the minute. The reply is a few numbers already read, so the asking needs
+/// no game: it goes on every `MIN_PASS_GAP` for `REPLY_FOR` after the last
+/// pass that held the reply, within `ASKS_PER_PAIR`.
+struct KeptReplies {
+    replies: Vec<super::salts_probe::Reply>,
+    endings: Vec<super::salts_probe::Ending>,
+    /// When the last pass that held them ran.
+    kept: Instant,
+    /// When Valve was last asked about them.
+    asked: Instant,
+}
+
+impl KeptReplies {
+    /// What a pass leaves to keep: the replies it could not key that carry a
+    /// metadata salt, less those `keyed` just now (match, metadata salt), and
+    /// the matches offered that are still without a reply. None when either
+    /// is empty.
+    fn after_a_pass(
+        unkeyed: &[super::salts_probe::Reply],
+        endings: &[super::salts_probe::Ending],
+        keyed: &[(u64, u32)],
+    ) -> Option<Self> {
+        let replies: Vec<_> = unkeyed
+            .iter()
+            .filter(|r| r.metadata_salt != 0 && !keyed.iter().any(|(_, salt)| *salt == r.metadata_salt))
+            .copied()
+            .collect();
+        let endings: Vec<_> = endings
+            .iter()
+            .filter(|e| !keyed.iter().any(|(id, _)| *id == e.match_id))
+            .copied()
+            .collect();
+        let now = Instant::now();
+        (!replies.is_empty() && !endings.is_empty()).then_some(Self { replies, endings, kept: now, asked: now })
+    }
+
+    /// Drops the matches that have their reply by now (`replied`), however
+    /// they got it.
+    fn forget(&mut self, replied: &[u64]) {
+        self.endings.retain(|e| !replied.contains(&e.match_id));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.replies.is_empty() || self.endings.is_empty()
+    }
+
+    /// Asks Valve once more. What it agrees to is returned and no longer
+    /// kept: the match, and every copy of the reply (memory often holds two).
+    fn ask(
+        &mut self,
+        tried: &mut Vec<(u64, u32)>,
+        has: &dyn Fn(&str) -> bool,
+    ) -> Vec<(u64, super::salts_probe::Reply)> {
+        let keyed = super::salts_probe::key_by_endings(&self.replies, &self.endings, tried, has);
+        for (match_id, reply) in &keyed {
+            self.replies.retain(|r| r.metadata_salt != reply.metadata_salt);
+            self.endings.retain(|e| e.match_id != *match_id);
+        }
+        keyed
+    }
+}
+
+/// How long after Valve was last asked about the kept replies it is asked
+/// again. With the game closed nothing else asks, so every `MIN_PASS_GAP`.
+/// With it open the passes looking for the reply ask as they run, each
+/// setting the time anew, and every asking counts towards `ASKS_PER_PAIR`: so
+/// only once three gaps have gone by with no pass, which is a match being
+/// played or a reader between slow passes.
+fn kept_ask_gap(game_open: bool) -> Duration {
+    if game_open { MIN_PASS_GAP * 3 } else { MIN_PASS_GAP }
+}
+
+/// One turn of the asking about the kept replies: drops what is settled or
+/// too old, asks Valve when it is time, and hands on the addresses of what
+/// Valve agreed to (`on_salts`), once each, as a pass does.
+fn ask_about_kept(
+    kept_replies: &mut Option<KeptReplies>,
+    game_open: bool,
+    replied: &mut Vec<u64>,
+    tried: &mut Vec<(u64, u32)>,
+    salts_sent: &mut Vec<String>,
+    has: &dyn Fn(&str) -> bool,
+    on_salts: &dyn Fn(&str),
+) {
+    let Some(kept) = kept_replies.as_mut() else {
+        return;
+    };
+    kept.forget(replied);
+    if kept.is_empty() {
+        *kept_replies = None;
+        return;
+    }
+    if kept.kept.elapsed() >= REPLY_FOR {
+        info!(
+            "Game memory: Valve never had the file for the {} kept (matches offered: {:?})",
+            plural(kept.replies.len(), "reply", "replies"),
+            kept.endings.iter().map(|e| e.match_id).collect::<Vec<_>>()
+        );
+        *kept_replies = None;
+        return;
+    }
+    if kept.asked.elapsed() < kept_ask_gap(game_open) {
+        return;
+    }
+    kept.asked = Instant::now();
+    for (match_id, reply) in kept.ask(tried, has) {
+        if !replied.contains(&match_id) {
+            replied.push(match_id);
+        }
+        info!(
+            "Game memory: Valve's reply for match {match_id}, kept from the last pass, keyed now that Valve has its file: cluster {}, metadata salt {}, replay salt {}",
+            reply.cluster, reply.metadata_salt, reply.replay_salt
+        );
+        let metadata = super::salts_probe::url(match_id, reply.cluster, reply.metadata_salt);
+        let replay =
+            (reply.replay_salt != 0).then(|| super::salts_probe::dem_url(match_id, reply.cluster, reply.replay_salt));
+        for url in std::iter::once(metadata).chain(replay) {
+            if !salts_sent.contains(&url) {
+                info!("Game memory: replay address from a kept reply: {url}");
+                on_salts(&url);
+                salts_sent.push(url);
+            }
+        }
+    }
+    if kept.is_empty() {
+        *kept_replies = None;
+    }
+}
+
+/// "1 reply", "2 replies".
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 /// Whether the console's match marker asks for a full pass: only for a match
 /// id not seen before, whose players and lobby object are new on the heap.
 /// Losing the marker and finding the same one again is the game rewriting
@@ -1753,6 +1896,9 @@ fn run(
     // The (match, metadata salt) pairs put to Valve when keying a reply the
     // game's history could not key, once per asking (see `key_by_endings`).
     let mut valve_asked: Vec<(u64, u32)> = Vec::new();
+    // Valve's replies the last pass could not key, asked about again after
+    // the pass, the game running or not (`KeptReplies`).
+    let mut kept_replies: Option<KeptReplies> = None;
     // The start times of the replies the game's history did not key on the
     // last full pass; the next one looks for those matches' summaries.
     let mut reply_starts: Vec<u32> = Vec::new();
@@ -1823,6 +1969,19 @@ fn run(
             shared.wait(Duration::from_secs(3600));
             continue;
         }
+
+        // The replies kept from the last pass, put to Valve again: with the
+        // game closed there is no pass left to ask, and the reply needs none,
+        // it is already read.
+        ask_about_kept(
+            &mut kept_replies,
+            game.is_some(),
+            &mut replied,
+            &mut valve_asked,
+            &mut salts_sent,
+            &**valve_has,
+            &**on_salts,
+        );
 
         let Some(pid) = game_pid(exe) else {
             if game.take().is_some() {
@@ -2058,6 +2217,12 @@ fn run(
                     {
                         keyed.push((match_id, reply, "a match that just ended, Valve agreeing"));
                     }
+                    // What Valve did not agree to yet is kept, with the
+                    // matches offered: its file takes over a minute to
+                    // appear, and the game may be closed before then
+                    // (`KeptReplies`).
+                    let done: Vec<(u64, u32)> = keyed.iter().map(|(id, r, _)| (*id, r.metadata_salt)).collect();
+                    kept_replies = KeptReplies::after_a_pass(&unkeyed, &endings, &done);
                 }
                 // The newest first: the match that just ended started last.
                 reply_starts.sort_unstable_by(|a, b| b.cmp(a));
@@ -3575,6 +3740,119 @@ mod tests {
         assert_eq!(game_end_of(Some(6), 7, None, Some(1)), None, "a match starting");
     }
 
+    /// 28 Nov 2026, match 145309994: the pass 11 s after the end held Valve's
+    /// reply twice, Valve did not have the file yet, and the game closed 19 s
+    /// later. The file was there within the minute.
+    #[test]
+    fn a_reply_valve_has_no_file_for_yet_is_kept_and_asked_about_without_the_game() {
+        use crate::salts_probe::{Ending, Reply, url};
+        let reply = Reply {
+            at: 0x0245_2c57_2210,
+            replay_salt: 0,
+            metadata_salt: 789_028_448,
+            cluster: 429,
+            start_time: 1_795_894_461,
+            end_time: 1_795_895_640,
+        };
+        let copy = Reply { at: 0x0245_d01c_8a80, ..reply };
+        let no_salt = Reply { at: 0x1000, metadata_salt: 0, ..reply };
+        let endings = [Ending { match_id: 145_309_994, ended_unix: 1_795_895_646 }];
+        // The pass keyed nothing: both copies are kept, the saltless one is not.
+        let mut kept = KeptReplies::after_a_pass(&[reply, copy, no_salt], &endings, &[]).expect("kept");
+        assert_eq!(kept.replies, vec![reply, copy]);
+        // The pass itself asked once (404); now Valve is asked again, once a
+        // call however many copies there are, and still has no file.
+        let mut tried = vec![(145_309_994_u64, 789_028_448_u32)];
+        let asked = std::cell::RefCell::new(Vec::new());
+        let not_yet = |u: &str| {
+            asked.borrow_mut().push(u.to_owned());
+            false
+        };
+        assert_eq!(kept.ask(&mut tried, &not_yet), vec![]);
+        assert_eq!(*asked.borrow(), vec![url(145_309_994, 429, 789_028_448)]);
+        assert!(!kept.is_empty(), "still kept");
+        // The file is there: keyed, and nothing is left to ask about.
+        let there = |u: &str| u == "http://replay429.valve.net/1422450/145309994_789028448.meta.bz2";
+        assert_eq!(kept.ask(&mut tried, &there), vec![(145_309_994, reply)]);
+        assert!(kept.is_empty() && kept.replies.is_empty() && kept.endings.is_empty());
+        assert_eq!(tried.len(), 3, "one asking a call");
+
+        // A match that got its reply some other way is no longer asked about.
+        let mut other = KeptReplies::after_a_pass(&[reply], &endings, &[]).expect("kept");
+        other.forget(&[145_309_994]);
+        assert!(other.is_empty());
+        let never = |_: &str| panic!("asked about a match that has its reply");
+        assert_eq!(other.ask(&mut Vec::new(), &never), vec![]);
+
+        // Nothing to keep: everything keyed in the pass, or no match to offer.
+        assert!(KeptReplies::after_a_pass(&[reply, copy], &endings, &[(145_309_994, 789_028_448)]).is_none());
+        assert!(KeptReplies::after_a_pass(&[reply], &[], &[]).is_none());
+        assert!(KeptReplies::after_a_pass(&[no_salt], &endings, &[]).is_none());
+        assert_eq!((plural(1, "reply", "replies"), plural(2, "reply", "replies")), ("1 reply".to_owned(), "2 replies".to_owned()));
+        assert_eq!((kept_ask_gap(false), kept_ask_gap(true)), (MIN_PASS_GAP, MIN_PASS_GAP * 3));
+    }
+
+    /// The whole turn, as the loop runs it with the game closed: nothing
+    /// until it is time, then Valve is asked, and what it agrees to is handed
+    /// on once, the replay's address with the metadata's.
+    #[test]
+    fn the_kept_replies_are_handed_on_once_valve_has_the_file() {
+        use crate::salts_probe::{Ending, Reply};
+        let reply = Reply {
+            at: 0x1000,
+            replay_salt: 378_167_767,
+            metadata_salt: 789_028_448,
+            cluster: 429,
+            start_time: 1_795_894_461,
+            end_time: 1_795_895_640,
+        };
+        let endings = [Ending { match_id: 145_309_994, ended_unix: 1_795_895_646 }];
+        let ago = |s: u64| Instant::now().checked_sub(Duration::from_secs(s)).expect("the PC has been up that long");
+        let sent = std::cell::RefCell::new(Vec::new());
+        let on_salts = |u: &str| sent.borrow_mut().push(u.to_owned());
+        let asks = std::cell::Cell::new(0);
+        let has = |_: &str| {
+            asks.set(asks.get() + 1);
+            asks.get() >= 2
+        };
+        let (mut replied, mut tried, mut salts_sent) = (Vec::new(), vec![(145_309_994_u64, 789_028_448_u32)], Vec::new());
+        let mut kept = KeptReplies::after_a_pass(&[reply], &endings, &[]);
+
+        // Just kept by a pass: not asked about yet.
+        ask_about_kept(&mut kept, false, &mut replied, &mut tried, &mut salts_sent, &has, &on_salts);
+        assert_eq!(asks.get(), 0);
+        // Half a minute on with the game closed: asked, and Valve has no file.
+        kept.as_mut().unwrap().asked = ago(31);
+        ask_about_kept(&mut kept, false, &mut replied, &mut tried, &mut salts_sent, &has, &on_salts);
+        assert_eq!((asks.get(), sent.borrow().len(), kept.is_some()), (1, 0, true));
+        // With the game open the passes do the asking: not yet.
+        kept.as_mut().unwrap().asked = ago(31);
+        ask_about_kept(&mut kept, true, &mut replied, &mut tried, &mut salts_sent, &has, &on_salts);
+        assert_eq!(asks.get(), 1);
+        // Closed again: the file is there, and both addresses go on.
+        ask_about_kept(&mut kept, false, &mut replied, &mut tried, &mut salts_sent, &has, &on_salts);
+        assert_eq!(
+            *sent.borrow(),
+            vec![
+                "http://replay429.valve.net/1422450/145309994_789028448.meta.bz2".to_owned(),
+                "http://replay429.valve.net/1422450/145309994_378167767.dem.bz2".to_owned(),
+            ]
+        );
+        assert_eq!(replied, vec![145_309_994]);
+        assert_eq!(salts_sent, *sent.borrow());
+        assert!(kept.is_none(), "nothing left to ask about");
+
+        // Five minutes after the last pass that held it, a reply is let go
+        // without another asking.
+        let mut old = KeptReplies::after_a_pass(&[reply], &endings, &[]);
+        old.as_mut().unwrap().kept = ago(REPLY_FOR.as_secs() + 1);
+        old.as_mut().unwrap().asked = ago(REPLY_FOR.as_secs() + 1);
+        let never = |_: &str| panic!("asked about a reply past its time");
+        ask_about_kept(&mut old, false, &mut Vec::new(), &mut Vec::new(), &mut Vec::new(), &never, &on_salts);
+        assert!(old.is_none());
+        assert_eq!(sent.borrow().len(), 2, "nothing more handed on");
+    }
+
     /// A player's log, 28 Nov 2026: two matches played and neither in the
     /// app. The console never named the first, and named the second without
     /// its end line ever being read.
@@ -4487,13 +4765,21 @@ mod slow_pc_tests {
         };
         let mut works = Vec::new();
         let mut found = Vec::new();
+        let started = Instant::now();
         sweep_players(read, &regions, 7, |work| { works.push(work); true }, &mut found);
+        let whole = started.elapsed();
         assert!(works.len() >= 2, "{works:?}");
         for w in &works {
-            // 16 pieces of 5 ms each make a block; no rest counted in it.
-            assert!((MS(75)..MS(400)).contains(w), "block took {w:?}");
+            // 16 pieces of 5 ms each make a block, so never under 80 ms less
+            // the timer's grain. No upper limit on one block: a sleep runs
+            // long on a busy PC (533 ms measured with ten cores taken), and
+            // a limit in wall time failed the release for it.
+            assert!(*w >= MS(75), "block took {w:?}");
             assert!(rest_after(SWEEP_PAUSE, *w, Speed::Balanced) >= MS(25), "{w:?}");
         }
+        // What the blocks are said to have taken is time the sweep spent:
+        // together never more than the whole sweep.
+        assert!(works.iter().sum::<Duration>() <= whole, "{works:?} in {whole:?}");
     }
 
     #[test]

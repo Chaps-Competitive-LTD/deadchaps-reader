@@ -1,5 +1,9 @@
 # DeadChaps reader
 
+## 1.0.21
+
+- Your match still reaches DeadChaps when you close the game straight after it. Valve takes about a minute to publish a finished match, and the reader could only check while the game was open, so closing it sooner lost the match's details. It now keeps checking for a few minutes after the game has closed.
+
 ## 1.0.20
 
 - A match you have just played shows in the Companion the moment it ends, with your hero, your score and whether you won. Before, many matches only appeared once DeadChaps had the match's details, a quarter of an hour later or not at all if you closed the game straight after the match.
