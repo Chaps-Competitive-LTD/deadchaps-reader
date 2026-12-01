@@ -1,5 +1,9 @@
 # DeadChaps reader
 
+## 1.0.22
+
+- Works with the game updates of 30 November. They moved where the game keeps the Mid Boss and rejuvenator counts, the match clock and the match's number, so the timers read wrong and a match could go unlisted. All of them are read from their new places.
+
 ## 1.0.21
 
 - Your match still reaches DeadChaps when you close the game straight after it. Valve takes about a minute to publish a finished match, and the reader could only check while the game was open, so closing it sooner lost the match's details. It now keeps checking for a few minutes after the game has closed.

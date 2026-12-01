@@ -11,7 +11,8 @@
 //! - the match mode, expected player count and winning team, and the mid
 //!   boss block (kill count, each team's rejuvenator credits, next spawn),
 //!   at the offsets below, from the client schema of build 25611908, the
-//!   mid boss block and the clock as moved by client 6871 (build 26953664).
+//!   mid boss block, the clock and the match id as moved by clients 6890
+//!   and 6891 (build 27044539).
 //!
 //! The game time itself is on each player's controller (see
 //! [`crate::players::GAME_TIME`]), and it keeps running through a pause. The
@@ -48,9 +49,14 @@ const WINNER: usize = 0xC0;
 // kill count moved 0x220 to 0x22C and the next spawn 0x22C to 0x240. At 0x220
 // the object now holds a hero drafter handle, which no longer reads as a count
 // and kept the whole object from being found.
-const BOSS_KILLS: usize = 0x22C;
+// Client 6890 took out one 4-byte field before the block,
+// m_nKothTrailingBonusResist, so the whole block sits 4 lower: kills 0x228,
+// the credits 0x22C and 0x230, the next spawn 0x23C. Read at the old places,
+// Amber's rejuvenator expiry time sat where Sapphire's credits were read, and
+// a time is not a count, so the object was not found while one was set.
+const BOSS_KILLS: usize = 0x228;
 /// The rejuvenator credits each team holds: `m_iAmberRejuvCount` and
-/// `m_iSapphireRejuvCount` in the client schema of client 6871. Each
+/// `m_iSapphireRejuvCount` in the client schema of client 6891. Each
 /// heavy hit on the dropped rejuvenator banks one credit for the hitter's
 /// team, three between them, and they run out when spent on a revive or
 /// after 180 s (generic_data's m_flRejuvinatorRebirthDuration). The game's
@@ -58,11 +64,11 @@ const BOSS_KILLS: usize = 0x22C;
 ///
 /// Both counts are read: either team can hold the credits, so one count
 /// alone misses every rejuvenator the other team takes.
-const AMBER_REJUV: usize = 0x230;
-const SAPPHIRE_REJUV: usize = 0x234;
+const AMBER_REJUV: usize = 0x22C;
+const SAPPHIRE_REJUV: usize = 0x230;
 /// More credits than this is not a count.
 const MAX_REJUV: u32 = 16;
-const NEXT_BOSS: usize = 0x240;
+const NEXT_BOSS: usize = 0x23C;
 /// How much of the object is read each time.
 pub const READ_BYTES: usize = NEXT_BOSS + 4;
 /// `m_vecBannedHeroes`, the heroes banned in the draft: a vector of hero ids,
@@ -77,21 +83,21 @@ pub const MAX_BANS: usize = 12;
 /// Hero ids are small; anything above this is not one.
 const MAX_HERO_ID: u32 = 1000;
 /// The match clock's fields, read separately: they sit 40 KB further on.
-/// Client 6871 moved the whole block 0x18 on (0x9FD4 to 0x9FEC), its own
-/// layout unchanged.
-pub const CLOCK_AT: usize = 0x9FEC; // m_iPauseTeam; the tick and clock follow at +4 and +8
+/// Client 6871 moved the whole block 0x18 on (0x9FD4 to 0x9FEC) and client
+/// 6890 moved it 8 back (to 0x9FE4), its own layout unchanged both times.
+pub const CLOCK_AT: usize = 0x9FE4; // m_iPauseTeam; the tick and clock follow at +4 and +8
 pub const CLOCK_BYTES: usize = 0x28;
 const PAUSE_TEAM: usize = 0x00;
 const CLOCK_TICK: usize = 0x04;
 const CLOCK_VALUE: usize = 0x08;
 const RESUME_AT: usize = 0x24;
 /// `m_unMatchID`, the match these rules belong to, 0x8C past the clock block.
-/// From the game's own client schema records of client 6883, where it sits
-/// between `m_bGGMarkAsNotScored` (0xA074) and `m_sGameplayExperiment`
-/// (0xA080). The console's line naming a match leaves memory within minutes
+/// From the game's own client schema records of client 6891, where it sits
+/// between `m_bGGMarkAsNotScored` (0xA06C) and `m_ExperimentTokenHashCode`
+/// (0xA078). The console's line naming a match leaves memory within minutes
 /// and many matches are played without it ever being read; this stays for as
 /// long as the object does. Read separately, like the clock.
-pub const MATCH_ID_AT: usize = 0xA078;
+pub const MATCH_ID_AT: usize = 0xA070;
 pub const MATCH_ID_BYTES: usize = 8;
 const TICKS_PER_SECOND: f32 = 64.0;
 /// The pre-game countdown starts the clock below zero.
@@ -408,13 +414,13 @@ mod tests {
         assert!((rules.next_boss - 1795.312).abs() < 1e-3);
     }
 
-    /// The mid boss block as the client schema of client 6871 lays it
-    /// out: kills 0x22C, Amber's credits 0x230, Sapphire's 0x234, the next
-    /// spawn 0x240. Credits held by Amber alone must still count.
+    /// The mid boss block as the client schema of client 6891 lays it
+    /// out: kills 0x228, Amber's credits 0x22C, Sapphire's 0x230, the next
+    /// spawn 0x23C. Credits held by Amber alone must still count.
     #[test]
     fn either_teams_rejuvenator_credits_are_read() {
-        assert_eq!((BOSS_KILLS, AMBER_REJUV, SAPPHIRE_REJUV, NEXT_BOSS), (0x22C, 0x230, 0x234, 0x240));
-        assert_eq!(CLOCK_AT, 0x9FEC);
+        assert_eq!((BOSS_KILLS, AMBER_REJUV, SAPPHIRE_REJUV, NEXT_BOSS), (0x228, 0x22C, 0x230, 0x23C));
+        assert_eq!((CLOCK_AT, MATCH_ID_AT), (0x9FE4, 0xA070));
         let mut amber = object(58.2, 1, 1460.0);
         amber[AMBER_REJUV..AMBER_REJUV + 4].copy_from_slice(&3_u32.to_le_bytes());
         let rules = parse(&amber).expect("rules");
