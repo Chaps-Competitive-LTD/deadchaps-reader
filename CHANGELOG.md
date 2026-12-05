@@ -1,5 +1,10 @@
 # DeadChaps reader
 
+## 1.0.23
+
+- Your matches reach DeadChaps sooner after they end, by up to about a minute. Once the reader has a finished match's details it waits for Valve to publish the match, and it now checks for that every few seconds where it used to check about every half minute.
+- Lighter on your PC after a match. While it waits for Valve the reader no longer reads through the game again every half minute.
+
 ## 1.0.22
 
 - Works with the game updates of 30 November. They moved where the game keeps the Mid Boss and rejuvenator counts, the match clock and the match's number, so the timers read wrong and a match could go unlisted. All of them are read from their new places.

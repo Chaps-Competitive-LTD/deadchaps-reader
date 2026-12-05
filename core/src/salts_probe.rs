@@ -346,6 +346,18 @@ pub fn key_by_endings(
     tried: &mut Vec<(u64, u32)>,
     has: &dyn Fn(&str) -> bool,
 ) -> Vec<(u64, Reply)> {
+    key_by_endings_within(replies, endings, tried, ASKS_PER_PAIR, has)
+}
+
+/// [`key_by_endings`] with the most askings per pair given: the worker asks
+/// about a reply it holds far more often than a pass can (`KeptReplies`).
+pub fn key_by_endings_within(
+    replies: &[Reply],
+    endings: &[Ending],
+    tried: &mut Vec<(u64, u32)>,
+    asks_per_pair: usize,
+    has: &dyn Fn(&str) -> bool,
+) -> Vec<(u64, Reply)> {
     let mut keyed: Vec<(u64, Reply)> = Vec::new();
     let mut asked = 0;
     let mut asked_now: Vec<(u64, u32)> = Vec::new();
@@ -359,7 +371,7 @@ pub fn key_by_endings(
                 || !ending.agrees_with(reply)
                 || keyed.iter().any(|(id, r)| *id == ending.match_id || r.at == reply.at)
                 || asked_now.contains(&pair)
-                || tried.iter().filter(|p| **p == pair).count() >= ASKS_PER_PAIR
+                || tried.iter().filter(|p| **p == pair).count() >= asks_per_pair
             {
                 continue;
             }
@@ -395,8 +407,14 @@ pub struct Ending {
 impl Ending {
     /// A reply with no end of its own is not ruled out: Valve decides.
     fn agrees_with(&self, reply: &Reply) -> bool {
+        reply.end_time == 0 || self.is_end_of(reply)
+    }
+
+    /// Whether the reply's own end is this match's end. Matches last twenty
+    /// minutes or more, so only the reply for this match can say so.
+    pub fn is_end_of(&self, reply: &Reply) -> bool {
         let end = u64::from(reply.end_time);
-        end == 0 || (end + END_BEFORE_AT_MOST >= self.ended_unix && end <= self.ended_unix + END_AFTER_AT_MOST)
+        end != 0 && end + END_BEFORE_AT_MOST >= self.ended_unix && end <= self.ended_unix + END_AFTER_AT_MOST
     }
 }
 

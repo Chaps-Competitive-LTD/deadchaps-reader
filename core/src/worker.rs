@@ -1030,8 +1030,16 @@ const REPLY_FOR: Duration = Duration::from_secs(300);
 /// the pass 11 s after match 145309994 ended held its reply, Valve answered
 /// 404, the game closed 19 s later, and the same address answered 200 within
 /// the minute. The reply is a few numbers already read, so the asking needs
-/// no game: it goes on every `MIN_PASS_GAP` for `REPLY_FOR` after the last
-/// pass that held the reply, within `ASKS_PER_PAIR`.
+/// no game and no reading: it goes on at `kept_ask_gap` for `REPLY_FOR` after
+/// the last pass that held the reply, within `KEPT_ASKS_PER_PAIR`.
+///
+/// The asking was every `MIN_PASS_GAP` with the game closed and left to the
+/// passes with it open, so a match's salts went out up to a pass late: on
+/// 5 Dec 2026 match 148889389's file was asked for 13 s after the end (404)
+/// and next 50 s later (200), and nine matches on one PC sent their salts 47
+/// to 93 s after the end. Asked every turn of the loop, the salts go out
+/// within seconds of Valve publishing the file, and while a reply is held
+/// for the match being waited on no pass is run for it (`reply_pass_wanted`).
 struct KeptReplies {
     replies: Vec<super::salts_probe::Reply>,
     endings: Vec<super::salts_probe::Ending>,
@@ -1039,7 +1047,31 @@ struct KeptReplies {
     kept: Instant,
     /// When Valve was last asked about them.
     asked: Instant,
+    /// When a pass first held one of these replies (`carried_from`).
+    since: Instant,
+    /// How long Valve took to answer the last asking.
+    took: Duration,
 }
+
+/// How long after Valve was last asked about the kept replies it is asked
+/// again: under `PLAYERS_EVERY`, so every turn of the loop asks.
+const KEPT_ASK_GAP: Duration = Duration::from_secs(4);
+/// The gap once the replies have been held for `KEPT_ASK_QUICK_FOR`, or when
+/// Valve took over `KEPT_ASK_SLOW_ANSWER` to answer: the loop waits on the
+/// answer, and the players are read on the same loop.
+const KEPT_ASK_SLOW_GAP: Duration = Duration::from_secs(15);
+/// Valve publishes a match's file within two minutes of its end as a rule
+/// (12 to 48 s on 5 Dec 2026, 70 to 85 s on 28 Nov, up to 165 s on 21 Sep).
+const KEPT_ASK_QUICK_FOR: Duration = Duration::from_secs(120);
+const KEPT_ASK_SLOW_ANSWER: Duration = Duration::from_secs(2);
+/// The most askings about one kept (match, reply) pair, the passes' own
+/// included: two minutes at the quick gap and the rest of the time a reply
+/// is kept at the slow one.
+const KEPT_ASKS_PER_PAIR: usize = 60;
+/// How long after a match is over a reply held for it spares the passes that
+/// look for one. Past this Valve is late with the file and the passes run as
+/// they did, should the reply held not be the match's after all.
+const KEPT_SPARES_PASSES_FOR: Duration = Duration::from_secs(120);
 
 impl KeptReplies {
     /// What a pass leaves to keep: the replies it could not key that carry a
@@ -1062,7 +1094,35 @@ impl KeptReplies {
             .copied()
             .collect();
         let now = Instant::now();
-        (!replies.is_empty() && !endings.is_empty()).then_some(Self { replies, endings, kept: now, asked: now })
+        (!replies.is_empty() && !endings.is_empty()).then_some(Self {
+            replies,
+            endings,
+            kept: now,
+            asked: now,
+            since: now,
+            took: Duration::ZERO,
+        })
+    }
+
+    /// Keeps the time a reply was first held when the pass before held one of
+    /// the same replies: each pass keeps anew, and the quick asking is for
+    /// the first minutes after the first.
+    fn carried_from(mut self, before: Option<&Self>) -> Self {
+        if let Some(before) = before
+            && before.replies.iter().any(|b| self.replies.iter().any(|r| r.metadata_salt == b.metadata_salt))
+        {
+            self.since = before.since;
+        }
+        self
+    }
+
+    /// Whether a reply is held whose own end is `match_id`'s: the match's
+    /// reply, read already and only waiting on Valve's file.
+    fn holds_reply_for(&self, match_id: u64) -> bool {
+        self.endings
+            .iter()
+            .filter(|e| e.match_id == match_id)
+            .any(|e| self.replies.iter().any(|r| e.is_end_of(r)))
     }
 
     /// Drops the matches that have their reply by now (`replied`), however
@@ -1082,7 +1142,15 @@ impl KeptReplies {
         tried: &mut Vec<(u64, u32)>,
         has: &dyn Fn(&str) -> bool,
     ) -> Vec<(u64, super::salts_probe::Reply)> {
-        let keyed = super::salts_probe::key_by_endings(&self.replies, &self.endings, tried, has);
+        let from = Instant::now();
+        let keyed = super::salts_probe::key_by_endings_within(
+            &self.replies,
+            &self.endings,
+            tried,
+            KEPT_ASKS_PER_PAIR,
+            has,
+        );
+        self.took = from.elapsed();
         for (match_id, reply) in &keyed {
             self.replies.retain(|r| r.metadata_salt != reply.metadata_salt);
             self.endings.retain(|e| e.match_id != *match_id);
@@ -1092,13 +1160,17 @@ impl KeptReplies {
 }
 
 /// How long after Valve was last asked about the kept replies it is asked
-/// again. With the game closed nothing else asks, so every `MIN_PASS_GAP`.
-/// With it open the passes looking for the reply ask as they run, each
-/// setting the time anew, and every asking counts towards `ASKS_PER_PAIR`: so
-/// only once three gaps have gone by with no pass, which is a match being
-/// played or a reader between slow passes.
-fn kept_ask_gap(game_open: bool) -> Duration {
-    if game_open { MIN_PASS_GAP * 3 } else { MIN_PASS_GAP }
+/// again, the game open or closed: every turn of the loop for the first
+/// minutes a reply is `held`, then every `KEPT_ASK_SLOW_GAP`, and at that gap
+/// whenever Valve `took` long to answer the last asking.
+fn kept_ask_gap(held: Duration, took: Duration) -> Duration {
+    if held >= KEPT_ASK_QUICK_FOR || took > KEPT_ASK_SLOW_ANSWER { KEPT_ASK_SLOW_GAP } else { KEPT_ASK_GAP }
+}
+
+/// How long the loop waits for the game to start: a turn sooner while
+/// replies are kept, so Valve is asked as often with the game closed as open.
+fn game_check_in(replies_kept: bool) -> Duration {
+    if replies_kept { PLAYERS_EVERY } else { GAME_CHECK_EVERY }
 }
 
 /// One turn of the asking about the kept replies: drops what is settled or
@@ -1106,7 +1178,6 @@ fn kept_ask_gap(game_open: bool) -> Duration {
 /// Valve agreed to (`on_salts`), once each, as a pass does.
 fn ask_about_kept(
     kept_replies: &mut Option<KeptReplies>,
-    game_open: bool,
     replied: &mut Vec<u64>,
     tried: &mut Vec<(u64, u32)>,
     salts_sent: &mut Vec<String>,
@@ -1130,7 +1201,7 @@ fn ask_about_kept(
         *kept_replies = None;
         return;
     }
-    if kept.asked.elapsed() < kept_ask_gap(game_open) {
+    if kept.asked.elapsed() < kept_ask_gap(kept.since.elapsed(), kept.took) {
         return;
     }
     kept.asked = Instant::now();
@@ -1549,9 +1620,15 @@ fn read_bans(game: &GameProcess, at: usize) -> Option<Vec<u32>> {
 /// quickly. Never while the next match is on (`match_on`): a lobby that
 /// empties and fills again within the window (a dodged or watched match)
 /// would otherwise have the reader read the whole game every half minute
-/// through the new match's lane phase.
-fn reply_pass_wanted(waiting: Option<(u64, Duration)>, replied: &[u64], match_on: bool) -> bool {
-    !match_on && waiting.is_some_and(|(match_id, gap)| gap < REPLY_FOR && !replied.contains(&match_id))
+/// through the new match's lane phase. Nor while the match's reply is `held`
+/// already and only Valve's file is waited on (`KeptReplies`), for the first
+/// `KEPT_SPARES_PASSES_FOR`: the asking needs no pass, and each pass reads
+/// the whole game for 6 to 9 s.
+fn reply_pass_wanted(waiting: Option<(u64, Duration)>, replied: &[u64], match_on: bool, held: bool) -> bool {
+    !match_on
+        && waiting.is_some_and(|(match_id, gap)| {
+            gap < REPLY_FOR && !replied.contains(&match_id) && !(held && gap < KEPT_SPARES_PASSES_FOR)
+        })
 }
 
 /// Whether a full pass runs now: the first for a game, then one every
@@ -1975,7 +2052,6 @@ fn run(
         // it is already read.
         ask_about_kept(
             &mut kept_replies,
-            game.is_some(),
             &mut replied,
             &mut valve_asked,
             &mut salts_sent,
@@ -2010,7 +2086,7 @@ fn run(
                 v.friends_presence.clear();
             });
             pass_reason = "the game exited";
-            shared.wait(GAME_CHECK_EVERY);
+            shared.wait(game_check_in(kept_replies.is_some()));
             continue;
         };
         if game.as_ref().is_none_or(|(open, _)| *open != pid) {
@@ -2222,7 +2298,8 @@ fn run(
                     // appear, and the game may be closed before then
                     // (`KeptReplies`).
                     let done: Vec<(u64, u32)> = keyed.iter().map(|(id, r, _)| (*id, r.metadata_salt)).collect();
-                    kept_replies = KeptReplies::after_a_pass(&unkeyed, &endings, &done);
+                    kept_replies = KeptReplies::after_a_pass(&unkeyed, &endings, &done)
+                        .map(|kept| kept.carried_from(kept_replies.as_ref()));
                 }
                 // The newest first: the match that just ended started last.
                 reply_starts.sort_unstable_by(|a, b| b.cmp(a));
@@ -2823,7 +2900,9 @@ fn run(
         // are seated and no rules object says otherwise; the end screen
         // (rules past in progress) is not a match on, and the reply comes then.
         let match_on = rules_now.map_or(seated, |r| r.state == STATE_IN_PROGRESS);
-        if reply_pass_wanted(waiting, &replied, match_on) {
+        let held = awaiting_reply
+            .is_some_and(|(id, _)| kept_replies.as_ref().is_some_and(|kept| kept.holds_reply_for(id)));
+        if reply_pass_wanted(waiting, &replied, match_on, held) {
             want_pass = true;
             pass_reason = "waiting on Valve's reply";
         } else if waiting.is_some_and(|(_, gap)| gap >= REPLY_FOR)
@@ -3334,14 +3413,21 @@ mod tests {
     fn a_full_pass_runs_first_then_on_events_or_seldom() {
         let secs = Duration::from_secs;
         assert!(pass_due(None, false, false, None, IDLE_PASS_EVERY), "a new game's first pass");
-        assert!(reply_pass_wanted(Some((105_808_982, secs(20))), &[], false), "the match just ended");
-        assert!(!reply_pass_wanted(Some((105_808_982, secs(20))), &[105_808_982], false), "its reply is read");
-        assert!(!reply_pass_wanted(Some((105_808_982, secs(300))), &[], false), "gave up after five minutes");
-        assert!(!reply_pass_wanted(None, &[], false), "no match ended");
+        assert!(reply_pass_wanted(Some((105_808_982, secs(20))), &[], false, false), "the match just ended");
+        assert!(!reply_pass_wanted(Some((105_808_982, secs(20))), &[105_808_982], false, false), "its reply is read");
+        assert!(!reply_pass_wanted(Some((105_808_982, secs(300))), &[], false, false), "gave up after five minutes");
+        assert!(!reply_pass_wanted(None, &[], false, false), "no match ended");
         assert!(
-            !reply_pass_wanted(Some((117_534_730, secs(225))), &[], true),
+            !reply_pass_wanted(Some((117_534_730, secs(225))), &[], true, false),
             "the next match is on: its lane phase is not read through"
         );
+        // The match's reply is held and only Valve's file is waited on: no
+        // pass for two minutes, then the passes as before.
+        assert!(!reply_pass_wanted(Some((148_889_389, secs(20))), &[], false, true), "held, Valve is asked without a pass");
+        assert!(!reply_pass_wanted(Some((148_889_389, secs(119))), &[], false, true));
+        assert!(reply_pass_wanted(Some((148_889_389, secs(120))), &[], false, true), "Valve is late: read again");
+        assert!(!reply_pass_wanted(Some((148_889_389, secs(300))), &[], false, true), "gave up all the same");
+        assert!(!reply_pass_wanted(Some((148_889_389, secs(150))), &[148_889_389], false, true), "keyed meanwhile");
         // Players gone mid match, rules in progress, no end line: held while
         // they are gone (67 s in this case)...
         let s = |n: u64| Duration::from_secs(n);
@@ -3720,12 +3806,12 @@ mod tests {
         let seated_now = seated_in_match(&lobby, true, running);
         assert!(seated_now, "seated all the same");
         let waiting = Some((117_534_730, Duration::from_secs(225)));
-        assert!(!reply_pass_wanted(waiting, &[], seated_now || running));
+        assert!(!reply_pass_wanted(waiting, &[], seated_now || running, false));
         // Back in the hideout, a hunt still in its window goes on.
         let party = vec![seated(318_657_394, 2, 1, true)];
         let seated_after = seated_in_match(&party, false, false);
         assert!(!seated_after);
-        assert!(reply_pass_wanted(Some((117_534_730, Duration::from_secs(60))), &[], seated_after));
+        assert!(reply_pass_wanted(Some((117_534_730, Duration::from_secs(60))), &[], seated_after, false));
     }
 
     #[test]
@@ -3789,7 +3875,86 @@ mod tests {
         assert!(KeptReplies::after_a_pass(&[reply], &[], &[]).is_none());
         assert!(KeptReplies::after_a_pass(&[no_salt], &endings, &[]).is_none());
         assert_eq!((plural(1, "reply", "replies"), plural(2, "reply", "replies")), ("1 reply".to_owned(), "2 replies".to_owned()));
-        assert_eq!((kept_ask_gap(false), kept_ask_gap(true)), (MIN_PASS_GAP, MIN_PASS_GAP * 3));
+    }
+
+    /// 5 Dec 2026, match 148889389: the pass 13 s after the end held the
+    /// reply and Valve answered 404; Valve was next asked 50 s later, when it
+    /// had the file. Asked every turn of the loop, the salts go out within a
+    /// turn of the file appearing, and no pass is run meanwhile.
+    #[test]
+    fn a_kept_reply_is_asked_about_every_turn_and_spares_the_passes() {
+        use crate::salts_probe::{Ending, Reply};
+        let secs = Duration::from_secs;
+        // Every turn of the loop for two minutes, the game open or closed,
+        // then every 15 s; and at 15 s whenever Valve was slow to answer.
+        assert!(KEPT_ASK_GAP < PLAYERS_EVERY, "a turn of the loop is never too soon to ask");
+        assert_eq!(kept_ask_gap(secs(0), secs(0)), secs(4));
+        assert_eq!(kept_ask_gap(secs(119), Duration::from_millis(2000)), secs(4));
+        assert_eq!(kept_ask_gap(secs(120), secs(0)), secs(15));
+        assert_eq!(kept_ask_gap(secs(10), Duration::from_millis(2001)), secs(15), "Valve is slow: the loop is not held up");
+        // With the game closed the loop turns as often as with it open while
+        // a reply is kept, and every 15 s as before otherwise.
+        assert_eq!((game_check_in(true), game_check_in(false)), (PLAYERS_EVERY, GAME_CHECK_EVERY));
+        // Two minutes of quick askings and the rest of a kept reply's time
+        // at the slow gap fit the most askings a pair gets.
+        let quick = KEPT_ASK_QUICK_FOR.as_secs() / KEPT_ASK_GAP.as_secs();
+        let slow = (REPLY_FOR - KEPT_ASK_QUICK_FOR).as_secs() / KEPT_ASK_SLOW_GAP.as_secs();
+        assert_eq!((quick, slow), (30, 12));
+        assert!(usize::try_from(quick + slow).unwrap() < KEPT_ASKS_PER_PAIR);
+
+        let reply = Reply {
+            at: 0x05b1_6d7e_9c00,
+            replay_salt: 182_871_109,
+            metadata_salt: 1_988_774_384,
+            cluster: 433,
+            start_time: 1_796_444_190,
+            end_time: 1_796_444_860,
+        };
+        let ended = Ending { match_id: 148_889_389, ended_unix: 1_796_444_873 };
+        let before = Ending { match_id: 148_204_947, ended_unix: 1_796_339_726 };
+        let kept = KeptReplies::after_a_pass(&[reply], &[ended, before], &[]).expect("kept");
+        // The reply's own end is the match's: it is that match's reply, and
+        // only that match's passes are spared.
+        assert!(kept.holds_reply_for(148_889_389));
+        assert!(!kept.holds_reply_for(148_204_947), "ended a day before the reply's end");
+        assert!(!kept.holds_reply_for(148_896_806), "not a match offered");
+        // A reply with no end of its own is still put to Valve, but spares
+        // no pass: nothing says it is this match's.
+        let endless = KeptReplies::after_a_pass(&[Reply { end_time: 0, ..reply }], &[ended], &[]).expect("kept");
+        assert!(!endless.holds_reply_for(148_889_389));
+
+        // The next pass keeps the same reply anew: the time it was first
+        // held stays, so the quick asking does not start over each pass.
+        let ago = |s: u64| Instant::now().checked_sub(secs(s)).expect("the PC has been up that long");
+        let mut first = KeptReplies::after_a_pass(&[reply], &[ended], &[]).expect("kept");
+        first.since = ago(100);
+        let again = KeptReplies::after_a_pass(&[reply], &[ended], &[]).expect("kept").carried_from(Some(&first));
+        assert_eq!(again.since, first.since);
+        let other = Reply { metadata_salt: 691_509_740, ..reply };
+        let fresh = KeptReplies::after_a_pass(&[other], &[ended], &[]).expect("kept").carried_from(Some(&first));
+        assert!(fresh.since > first.since, "another reply starts its own time");
+        let alone = KeptReplies::after_a_pass(&[reply], &[ended], &[]).expect("kept").carried_from(None);
+        assert!(alone.since > first.since);
+
+        // A pass stops asking about a pair after eight askings; the kept
+        // reply is asked about up to sixty times, the passes' askings counted.
+        let asks = std::cell::Cell::new(0_usize);
+        let not_yet = |_: &str| {
+            asks.set(asks.get() + 1);
+            false
+        };
+        let mut kept = KeptReplies::after_a_pass(&[reply], &[ended], &[]).expect("kept");
+        let mut tried = vec![(148_889_389_u64, 1_988_774_384_u32)];
+        for _ in 0..KEPT_ASKS_PER_PAIR + 5 {
+            assert_eq!(kept.ask(&mut tried, &not_yet), vec![]);
+        }
+        assert_eq!((asks.get(), tried.len()), (KEPT_ASKS_PER_PAIR - 1, KEPT_ASKS_PER_PAIR));
+        assert_eq!(
+            crate::salts_probe::key_by_endings(&[reply], &[ended], &mut tried, &not_yet),
+            vec![],
+            "a pass asks no more either"
+        );
+        assert_eq!(asks.get(), KEPT_ASKS_PER_PAIR - 1);
     }
 
     /// The whole turn, as the loop runs it with the game closed: nothing
@@ -3818,19 +3983,33 @@ mod tests {
         let (mut replied, mut tried, mut salts_sent) = (Vec::new(), vec![(145_309_994_u64, 789_028_448_u32)], Vec::new());
         let mut kept = KeptReplies::after_a_pass(&[reply], &endings, &[]);
 
-        // Just kept by a pass: not asked about yet.
-        ask_about_kept(&mut kept, false, &mut replied, &mut tried, &mut salts_sent, &has, &on_salts);
+        // Just kept by a pass, which asked as it ran: not asked about yet.
+        ask_about_kept(&mut kept, &mut replied, &mut tried, &mut salts_sent, &has, &on_salts);
         assert_eq!(asks.get(), 0);
-        // Half a minute on with the game closed: asked, and Valve has no file.
-        kept.as_mut().unwrap().asked = ago(31);
-        ask_about_kept(&mut kept, false, &mut replied, &mut tried, &mut salts_sent, &has, &on_salts);
+        kept.as_mut().unwrap().asked = ago(3);
+        ask_about_kept(&mut kept, &mut replied, &mut tried, &mut salts_sent, &has, &on_salts);
+        assert_eq!(asks.get(), 0, "under a turn of the loop since the last asking");
+        // A turn of the loop on: asked, and Valve has no file.
+        kept.as_mut().unwrap().asked = ago(5);
+        ask_about_kept(&mut kept, &mut replied, &mut tried, &mut salts_sent, &has, &on_salts);
         assert_eq!((asks.get(), sent.borrow().len(), kept.is_some()), (1, 0, true));
-        // With the game open the passes do the asking: not yet.
-        kept.as_mut().unwrap().asked = ago(31);
-        ask_about_kept(&mut kept, true, &mut replied, &mut tried, &mut salts_sent, &has, &on_salts);
+        // Asked just now: the next turn's time has not come.
+        ask_about_kept(&mut kept, &mut replied, &mut tried, &mut salts_sent, &has, &on_salts);
         assert_eq!(asks.get(), 1);
-        // Closed again: the file is there, and both addresses go on.
-        ask_about_kept(&mut kept, false, &mut replied, &mut tried, &mut salts_sent, &has, &on_salts);
+        // Held for over two minutes: a turn of the loop is too soon by then.
+        kept.as_mut().unwrap().asked = ago(5);
+        kept.as_mut().unwrap().since = ago(121);
+        ask_about_kept(&mut kept, &mut replied, &mut tried, &mut salts_sent, &has, &on_salts);
+        assert_eq!(asks.get(), 1);
+        // Valve took long over the last answer: the same.
+        kept.as_mut().unwrap().since = ago(20);
+        kept.as_mut().unwrap().took = Duration::from_secs(6);
+        ask_about_kept(&mut kept, &mut replied, &mut tried, &mut salts_sent, &has, &on_salts);
+        assert_eq!(asks.get(), 1);
+        // The next turn after a quick answer: the file is there, and both
+        // addresses go on.
+        kept.as_mut().unwrap().took = Duration::ZERO;
+        ask_about_kept(&mut kept, &mut replied, &mut tried, &mut salts_sent, &has, &on_salts);
         assert_eq!(
             *sent.borrow(),
             vec![
@@ -3848,7 +4027,7 @@ mod tests {
         old.as_mut().unwrap().kept = ago(REPLY_FOR.as_secs() + 1);
         old.as_mut().unwrap().asked = ago(REPLY_FOR.as_secs() + 1);
         let never = |_: &str| panic!("asked about a reply past its time");
-        ask_about_kept(&mut old, false, &mut Vec::new(), &mut Vec::new(), &mut Vec::new(), &never, &on_salts);
+        ask_about_kept(&mut old, &mut Vec::new(), &mut Vec::new(), &mut Vec::new(), &never, &on_salts);
         assert!(old.is_none());
         assert_eq!(sent.borrow().len(), 2, "nothing more handed on");
     }
