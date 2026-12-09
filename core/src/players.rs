@@ -60,6 +60,28 @@ const IDENTITY_PTR: usize = 0x10;
 const IDENTITY_HANDLE: usize = 0x10;
 const MAX_PLAYER_INDEX: u16 = 64;
 
+/// Our hero's build, which sits on the hero pawn, not the controller. From the
+/// client schema in client.dll on disk (9 Dec 2026):
+/// `CCitadelPlayerController::m_hHeroPawn` 0x8C0, `C_BasePlayerPawn::m_hController`
+/// 0x1050 and `C_CitadelPlayerPawn::m_unHeroBuildID` 0x1308. Checked live in the
+/// hideout that day: the id followed every build picked within a second, and
+/// matched the build's id on deadlock-api.
+const HERO_PAWN: usize = 0x8C0;
+const PAWN_CONTROLLER: usize = 0x1050;
+const HERO_BUILD_ID: usize = 0x1308;
+/// The game links every entity's identity into one list, previous at 0x50 and
+/// next at 0x58 of the identity (measured live, 9 Dec 2026: from our
+/// controller the two ways held every identity there was, our pawn among
+/// them). The pawn is found by walking it to the identity carrying the
+/// controller's pawn handle.
+const IDENTITY_PREV: usize = 0x50;
+const IDENTITY_NEXT: usize = 0x58;
+/// An identity read in one go, through its next link.
+const IDENTITY_READ: usize = IDENTITY_NEXT + 8;
+/// Entity indexes are 15 bits, so no list is longer.
+const MAX_ENTITIES: usize = 0x8000;
+const NO_HANDLE: u32 = 0xFFFF_FFFF;
+
 /// The game time on the controller: a float in seconds, rising one second a
 /// second (measured on the live game).
 pub const GAME_TIME: usize = 0x3C0;
@@ -148,6 +170,11 @@ pub struct MatchPlayer {
     /// the match's end rather than in the player list.
     #[serde(skip)]
     pub hero_damage: Option<u32>,
+    /// The build our hero is playing (`hero_build`), read for our player
+    /// only. None for everyone else and when no build is picked; left out of
+    /// the view then, and None from readers that never read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hero_build: Option<u32>,
 }
 
 /// A player's ultimate as the game keeps it for the scoreboard. The start
@@ -306,6 +333,7 @@ pub fn player_at(
         is_us: account_id == our_account,
         ult: ult_at(buf, data),
         hero_damage: u32_at(buf, data + HERO_DAMAGE).filter(|d| *d <= MAX_HERO_DAMAGE),
+        hero_build: None,
     };
     let plausible = (MIN_TEAM..=MAX_TEAM).contains(&player.team)
         && player.slot <= MAX_SLOT
@@ -337,6 +365,105 @@ pub fn entity_index(read: impl Fn(usize, &mut [u8]) -> usize, at: usize) -> Opti
     }
     let index = u16::try_from(u32::from_le_bytes(handle) & 0x7FFF).ok()?;
     (1..=MAX_PLAYER_INDEX).contains(&index).then_some(index)
+}
+
+/// Where a controller's hero pawn was found, kept so the identity list is
+/// walked once per pawn rather than on every read. A walk that found nothing
+/// is kept too, and tried again every `WALK_AGAIN_EVERY` reads: the pawn may
+/// not be in the list yet while a match loads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PawnSeen {
+    controller: usize,
+    handle: u32,
+    pawn: Option<usize>,
+    misses: u32,
+}
+
+const WALK_AGAIN_EVERY: u32 = 12;
+
+fn read_u32(read: &impl Fn(usize, &mut [u8]) -> usize, at: usize) -> Option<u32> {
+    let mut b = [0_u8; 4];
+    (read(at, &mut b) == 4).then(|| u32::from_le_bytes(b))
+}
+
+fn read_ptr(read: &impl Fn(usize, &mut [u8]) -> usize, at: usize) -> Option<usize> {
+    let mut b = [0_u8; 8];
+    if read(at, &mut b) != 8 {
+        return None;
+    }
+    usize::try_from(u64::from_le_bytes(b)).ok().filter(|p| *p >= 0x10000)
+}
+
+/// An entity's identity and its handle, when the identity points back at it.
+fn identity_of(read: &impl Fn(usize, &mut [u8]) -> usize, entity: usize) -> Option<(usize, u32)> {
+    let identity = read_ptr(read, entity + IDENTITY_PTR)?;
+    if read_ptr(read, identity)? != entity {
+        return None;
+    }
+    Some((identity, read_u32(read, identity + IDENTITY_HANDLE)?))
+}
+
+/// The pawn whose handle is `handle`, found by walking the identity list both
+/// ways from `from` (an identity).
+fn walk_to(read: &impl Fn(usize, &mut [u8]) -> usize, from: usize, handle: u32) -> Option<usize> {
+    let mut buf = [0_u8; IDENTITY_READ];
+    for link in [IDENTITY_NEXT, IDENTITY_PREV] {
+        let mut at = read_ptr(read, from + link);
+        for _ in 0..MAX_ENTITIES {
+            let Some(identity) = at.filter(|a| *a != from) else {
+                break;
+            };
+            if read(identity, &mut buf) != IDENTITY_READ {
+                break;
+            }
+            if u32_at(&buf, IDENTITY_HANDLE) == Some(handle) {
+                return u64_at(&buf, 0).and_then(|e| usize::try_from(e).ok());
+            }
+            at = u64_at(&buf, link)
+                .and_then(|p| usize::try_from(p).ok())
+                .filter(|p| *p >= 0x10000);
+        }
+    }
+    None
+}
+
+/// The build our hero is playing (`m_unHeroBuildID`, the id deadlock-api and
+/// the game's build browser use), for the player controller at `controller`:
+/// Some(0) when the pawn reads and no build is picked. None when there is no
+/// hero pawn yet or anything along the way fails its check: the pawn's
+/// identity must carry the controller's pawn handle and the pawn must name
+/// the controller as its own. `seen` keeps where the pawn was found between
+/// reads.
+pub fn hero_build(
+    read: impl Fn(usize, &mut [u8]) -> usize,
+    controller: usize,
+    seen: &mut Option<PawnSeen>,
+) -> Option<u32> {
+    let handle = read_u32(&read, controller + HERO_PAWN).filter(|h| *h != 0 && *h != NO_HANDLE);
+    let Some(handle) = handle else {
+        *seen = None;
+        return None;
+    };
+    let (identity, controller_handle) = identity_of(&read, controller)?;
+    let ours = |pawn: usize| {
+        identity_of(&read, pawn).is_some_and(|(_, h)| h == handle)
+            && read_u32(&read, pawn + PAWN_CONTROLLER) == Some(controller_handle)
+    };
+    let same = seen.filter(|s| s.controller == controller && s.handle == handle);
+    let pawn = match same {
+        Some(PawnSeen { pawn: Some(pawn), .. }) if ours(pawn) => pawn,
+        Some(PawnSeen { pawn: None, misses, .. }) if (misses + 1) % WALK_AGAIN_EVERY != 0 => {
+            *seen = Some(PawnSeen { controller, handle, pawn: None, misses: misses + 1 });
+            return None;
+        }
+        _ => {
+            let pawn = walk_to(&read, identity, handle).filter(|p| ours(*p));
+            let misses = same.filter(|_| pawn.is_none()).map_or(0, |s| s.misses + 1);
+            *seen = Some(PawnSeen { controller, handle, pawn, misses });
+            pawn?
+        }
+    };
+    read_u32(&read, pawn + HERO_BUILD_ID)
 }
 
 /// The name, up to its first zero. None when the bytes are not a name.
@@ -629,6 +756,48 @@ mod tests {
         }
     }
 
+    /// Our build as `hero_build` reads it off the live game, once a second
+    /// for `DEADCHAPS_PROBE_SECONDS` (default 30): pick builds in the game
+    /// and watch it follow.
+    /// `DEADCHAPS_PROBE_ACCOUNT=<id> cargo test --release --features process live_hero_build -- --ignored --nocapture`
+    #[cfg(all(windows, feature = "process"))]
+    #[test]
+    #[ignore = "reads the running game, by hand only"]
+    fn live_hero_build() {
+        let account: u32 = std::env::var("DEADCHAPS_PROBE_ACCOUNT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .expect("DEADCHAPS_PROBE_ACCOUNT names the test account");
+        assert_ne!(account, 106_448_300, "memory tests run on the test account only");
+        let seconds: u64 = std::env::var("DEADCHAPS_PROBE_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+        let pid = crate::game_process::game_pid("deadlock.exe").expect("the game is running");
+        let game = super::super::process::GameProcess::open(pid).expect("the game opens for reading");
+        let mut ours = None;
+        for region in game.private_regions() {
+            let mut buf = vec![0_u8; region.size.min(512 << 20)];
+            let got = game.read(region.base, &mut buf);
+            buf.truncate(got);
+            if let Some((at, _)) = find_players(&buf, Offsets::CURRENT, account).into_iter().find(|(_, p)| p.is_us) {
+                ours = Some(region.base + at);
+                break;
+            }
+        }
+        let controller = ours.expect("our player object");
+        let mut seen = None;
+        let started = std::time::Instant::now();
+        let first = hero_build(|a, b| game.read(a, b), controller, &mut seen);
+        eprintln!("BUILD {first:?}, pawn found in {:?}", started.elapsed());
+        let mut last = first;
+        for _ in 0..seconds {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let now = hero_build(|a, b| game.read(a, b), controller, &mut seen);
+            if now != last {
+                eprintln!("BUILD {now:?}");
+                last = now;
+            }
+        }
+    }
+
     /// The lane block as the live game holds it for every player: from
     /// `m_nAssignedLane` on, `00 lane 00 01 00 01`, at 0x838 in build
     /// 25611908. The lane is the second byte; the first is 0 for everyone.
@@ -672,6 +841,146 @@ mod tests {
             buf.len()
         };
         assert_eq!(entity_index(bad, 0x1000), None, "4095 is not a player's index");
+    }
+
+    /// A game's memory for the build tests: entities and identities laid out
+    /// the way the game keeps them, read through a counter of reads.
+    struct Fake {
+        bytes: std::collections::BTreeMap<usize, u8>,
+        reads: std::cell::Cell<usize>,
+    }
+
+    const CONTROLLER: usize = 0x10_0000;
+    const PAWN: usize = 0x20_0000;
+    const CONTROLLER_HANDLE: u32 = 0x0108_0001;
+    const PAWN_HANDLE: u32 = 0x0079_012F;
+    /// Identities 0x70 apart, as the game keeps them; the controller's is 1.
+    fn identity(n: usize) -> usize {
+        0x50_0000 + n * 0x70
+    }
+
+    impl Fake {
+        fn put(&mut self, at: usize, src: &[u8]) {
+            for (i, b) in src.iter().enumerate() {
+                self.bytes.insert(at + i, *b);
+            }
+        }
+
+        /// Our controller as identity 1 and our pawn as identity `pawn_at`
+        /// of `count`, every identity linked to its neighbours, and other
+        /// entities in the rest.
+        fn game(count: usize, pawn_at: usize, build: u32) -> Self {
+            let mut f = Self { bytes: std::collections::BTreeMap::new(), reads: std::cell::Cell::new(0) };
+            for n in 0..count {
+                let (entity, handle) = match n {
+                    1 => (CONTROLLER, CONTROLLER_HANDLE),
+                    _ if n == pawn_at => (PAWN, PAWN_HANDLE),
+                    _ => (0x90_0000 + n * 0x2000, 0x0050_0000 + u32::try_from(n).unwrap()),
+                };
+                let id = identity(n);
+                f.put(id, &[0; 0x70]);
+                f.put(id, &(entity as u64).to_le_bytes());
+                f.put(id + IDENTITY_HANDLE, &handle.to_le_bytes());
+                let prev = if n == 0 { 0 } else { identity(n - 1) };
+                let next = if n + 1 == count { 0 } else { identity(n + 1) };
+                f.put(id + IDENTITY_PREV, &(prev as u64).to_le_bytes());
+                f.put(id + IDENTITY_NEXT, &(next as u64).to_le_bytes());
+                f.put(entity + IDENTITY_PTR, &(id as u64).to_le_bytes());
+            }
+            f.put(CONTROLLER + HERO_PAWN, &PAWN_HANDLE.to_le_bytes());
+            f.put(PAWN + PAWN_CONTROLLER, &CONTROLLER_HANDLE.to_le_bytes());
+            f.put(PAWN + HERO_BUILD_ID, &build.to_le_bytes());
+            f
+        }
+
+        fn read(&self, at: usize, buf: &mut [u8]) -> usize {
+            self.reads.set(self.reads.get() + 1);
+            for (i, b) in buf.iter_mut().enumerate() {
+                match self.bytes.get(&(at + i)) {
+                    Some(v) => *b = *v,
+                    None => return 0,
+                }
+            }
+            buf.len()
+        }
+    }
+
+    #[test]
+    fn our_build_is_read_off_the_pawn_found_through_the_identity_list() {
+        // The pawn after the controller in the list, and before it.
+        for (count, pawn_at) in [(400, 303), (400, 0)] {
+            let game = Fake::game(count, pawn_at, 778_543);
+            let mut seen = None;
+            assert_eq!(hero_build(|a, b| game.read(a, b), CONTROLLER, &mut seen), Some(778_543));
+            assert_eq!(seen.and_then(|s| s.pawn), Some(PAWN));
+            // Kept: the second read goes straight to the pawn.
+            game.reads.set(0);
+            assert_eq!(hero_build(|a, b| game.read(a, b), CONTROLLER, &mut seen), Some(778_543));
+            assert!(game.reads.get() < 12, "{} reads with the pawn kept", game.reads.get());
+        }
+    }
+
+    #[test]
+    fn a_pawn_with_no_build_picked_reads_zero() {
+        let game = Fake::game(10, 5, 0);
+        assert_eq!(hero_build(|a, b| game.read(a, b), CONTROLLER, &mut None), Some(0));
+    }
+
+    #[test]
+    fn no_build_is_read_off_a_pawn_that_is_not_ours() {
+        // A pawn naming another controller.
+        let mut game = Fake::game(10, 5, 778_543);
+        game.put(PAWN + PAWN_CONTROLLER, &0x0108_0002_u32.to_le_bytes());
+        assert_eq!(hero_build(|a, b| game.read(a, b), CONTROLLER, &mut None), None);
+        // No hero pawn yet.
+        for none in [0, NO_HANDLE] {
+            let mut game = Fake::game(10, 5, 778_543);
+            game.put(CONTROLLER + HERO_PAWN, &none.to_le_bytes());
+            let mut seen = None;
+            assert_eq!(hero_build(|a, b| game.read(a, b), CONTROLLER, &mut seen), None);
+            assert_eq!(seen, None);
+        }
+        // A pawn whose identity does not point back at it.
+        let mut game = Fake::game(10, 5, 778_543);
+        game.put(PAWN + IDENTITY_PTR, &(identity(6) as u64).to_le_bytes());
+        assert_eq!(hero_build(|a, b| game.read(a, b), CONTROLLER, &mut None), None);
+    }
+
+    #[test]
+    fn a_pawn_moved_or_changed_is_found_again() {
+        let mut game = Fake::game(10, 5, 211_035);
+        let mut seen = None;
+        assert_eq!(hero_build(|a, b| game.read(a, b), CONTROLLER, &mut seen), Some(211_035));
+        // A new hero: a new pawn handle and a new pawn elsewhere in the list.
+        let mut moved = Fake::game(10, 8, 778_543);
+        moved.put(CONTROLLER + HERO_PAWN, &0x007A_0130_u32.to_le_bytes());
+        moved.put(identity(8) + IDENTITY_HANDLE, &0x007A_0130_u32.to_le_bytes());
+        assert_eq!(hero_build(|a, b| moved.read(a, b), CONTROLLER, &mut seen), Some(778_543));
+        // The same handle, but the kept pawn no longer checks out.
+        game.put(identity(5) + IDENTITY_HANDLE, &0x0050_0005_u32.to_le_bytes());
+        game.put(identity(7), &(PAWN as u64).to_le_bytes());
+        game.put(identity(7) + IDENTITY_HANDLE, &PAWN_HANDLE.to_le_bytes());
+        game.put(PAWN + IDENTITY_PTR, &(identity(7) as u64).to_le_bytes());
+        let mut seen = Some(PawnSeen { controller: CONTROLLER, handle: PAWN_HANDLE, pawn: Some(PAWN + 0x40), misses: 0 });
+        assert_eq!(hero_build(|a, b| game.read(a, b), CONTROLLER, &mut seen), Some(211_035));
+    }
+
+    #[test]
+    fn a_pawn_not_in_the_list_is_looked_for_again_now_and_then() {
+        let mut game = Fake::game(50, 30, 778_543);
+        game.put(identity(30) + IDENTITY_HANDLE, &0x0050_001E_u32.to_le_bytes());
+        let mut seen = None;
+        let mut walks = 0;
+        for _ in 0..36 {
+            game.reads.set(0);
+            assert_eq!(hero_build(|a, b| game.read(a, b), CONTROLLER, &mut seen), None);
+            walks += usize::from(game.reads.get() > 20);
+        }
+        assert_eq!(walks, 3, "walked on the first read and every 12th after");
+        // Once it is there, the next walk finds it.
+        game.put(identity(30) + IDENTITY_HANDLE, &PAWN_HANDLE.to_le_bytes());
+        let found = (0..WALK_AGAIN_EVERY).find_map(|_| hero_build(|a, b| game.read(a, b), CONTROLLER, &mut seen));
+        assert_eq!(found, Some(778_543));
     }
 
     #[test]

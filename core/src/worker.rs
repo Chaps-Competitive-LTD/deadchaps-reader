@@ -1764,6 +1764,13 @@ fn ended_match(
     }
 }
 
+/// The build last read for our player, when `us` is still the same seat with
+/// the same hero: what a failed read of the build falls back on.
+fn kept_build(us: &MatchPlayer, last: Option<&MatchPlayer>) -> Option<u32> {
+    last.filter(|l| (l.team, l.slot, l.hero_id) == (us.team, us.slot, us.hero_id))
+        .and_then(|l| l.hero_build)
+}
+
 fn newest_end(ends: &[MatchEnd]) -> Option<MatchEnd> {
     ends.iter().copied().max_by_key(|e| e.match_id)
 }
@@ -1902,6 +1909,10 @@ fn run(
     // The local player as last read, kept after the lobby goes, so the match
     // that just ended can carry their numbers.
     let mut last_us: Option<MatchPlayer> = None;
+    // Where our hero pawn was found, for reading the build we play
+    // (`players::hero_build`) without walking the game's entity list each time.
+    let mut our_pawn: Option<players::PawnSeen> = None;
+    let mut build_logged: Option<u32> = None;
     // Our player seen playing a match the console has not named
     // (`playing_unnamed`), until the lobby empties or the game ends it.
     let mut playing_seen = false;
@@ -2704,6 +2715,21 @@ fn run(
             }
             seat_doubles = doubles;
         }
+        // The build we play, on our player only, once the leftovers and
+        // seat doubles are gone. A read that fails keeps the
+        // build last read in the same seat, so one missed read does not tell
+        // the site we dropped it.
+        if let Some((at, us)) = found.players.iter_mut().find(|(_, p)| p.is_us) {
+            let read = players::hero_build(|a, b| process.read(a, b), *at, &mut our_pawn);
+            us.hero_build = match read {
+                Some(build) => Some(build).filter(|b| *b > 0),
+                None => kept_build(us, last_us.as_ref()),
+            };
+            if us.hero_build != build_logged {
+                info!("Game memory: our build reads {:?} (hero {})", us.hero_build, us.hero_id);
+                build_logged = us.hero_build;
+            }
+        }
         player_spots = found.players.iter().map(|(at, _)| *at).collect();
         let previous: Vec<u32> = lock(&shared.view)
             .match_players
@@ -3233,6 +3259,24 @@ mod tests {
     use crate::view::KEEP_ENDED_FOR;
 
     #[test]
+    fn a_failed_build_read_keeps_the_build_of_the_same_seat_only() {
+        let mut last = seated(1_000_001, 2, 6, true);
+        last.hero_id = 13;
+        last.hero_build = Some(778_543);
+        let mut us = last.clone();
+        us.hero_build = None;
+        assert_eq!(kept_build(&us, Some(&last)), Some(778_543));
+        assert_eq!(kept_build(&us, None), None);
+        for other in [
+            MatchPlayer { hero_id: 7, ..us.clone() },
+            MatchPlayer { slot: 2, ..us.clone() },
+            MatchPlayer { team: 3, ..us.clone() },
+        ] {
+            assert_eq!(kept_build(&other, Some(&last)), None, "another seat or hero starts with no build");
+        }
+    }
+
+    #[test]
     fn a_seat_read_twice_keeps_the_object_that_moved() {
         // Slot 4 of team 2 holds the last match's player, frozen at level 31,
         // and the new one, whose reading last changed minutes later.
@@ -3676,6 +3720,7 @@ mod tests {
             is_us,
             ult: None,
             hero_damage: None,
+            hero_build: None,
         }
     }
 
@@ -4525,6 +4570,7 @@ mod tests {
             is_us: true,
             ult: None,
             hero_damage: None,
+            hero_build: None,
         };
         let end = MatchEnd {
             lobby_id: 1,
