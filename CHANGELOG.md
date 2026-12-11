@@ -1,5 +1,9 @@
 # DeadChaps reader
 
+## 1.0.25
+
+- Your matches reach DeadChaps quicker on PCs short of memory. After a match the reader now waits a few seconds for Valve's details to arrive before it looks, and keeps looking a couple more times, where a slow PC used to get one early look and then give up.
+
 ## 1.0.24
 
 - Reads which build you are playing on your hero, so DeadChaps can count your wins and losses on each build you play. Before this, a match only counted towards a build once its replay was analysed, which happens for about two matches in three.

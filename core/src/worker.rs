@@ -1020,6 +1020,13 @@ fn regions_holding(regions: &[Region], spots: &[usize]) -> Vec<Region> {
 /// for it (the metadata salt), a pass every `MIN_PASS_GAP`.
 const REPLY_FOR: Duration = Duration::from_secs(300);
 
+/// How long after a match ends the first pass for its reply waits. The game
+/// holds Valve's reply 11 to 13 s after the end (28 Nov and 5 Dec 2026). A
+/// pass begun at once can read the reply's memory before it arrives, and on a
+/// PC short of memory that pass takes a minute: on 11 Dec 2026 one began 6 s
+/// after match 152322122 ended, read for 67 s and found no reply.
+const REPLY_FIRST_LOOK: Duration = Duration::from_secs(12);
+
 /// Valve's replies a pass read but could not key, kept with the matches
 /// offered as their key, so Valve can be asked again without the game.
 ///
@@ -1627,8 +1634,24 @@ fn read_bans(game: &GameProcess, at: usize) -> Option<Vec<u32>> {
 fn reply_pass_wanted(waiting: Option<(u64, Duration)>, replied: &[u64], match_on: bool, held: bool) -> bool {
     !match_on
         && waiting.is_some_and(|(match_id, gap)| {
-            gap < REPLY_FOR && !replied.contains(&match_id) && !(held && gap < KEPT_SPARES_PASSES_FOR)
+            (REPLY_FIRST_LOOK..REPLY_FOR).contains(&gap)
+                && !replied.contains(&match_id)
+                && !(held && gap < KEPT_SPARES_PASSES_FOR)
         })
+}
+
+/// The least time between the passes that look for Valve's reply after a
+/// match (`reply_pass_wanted`): `pass_rest`, but never longer than the last
+/// pass took, or `MIN_PASS_GAP`. The longer rest keeps a slow PC's game
+/// smooth while a match is played; these passes run only with no match on.
+/// At 4 times a 67 s pass it put the next pass 264 s on, past `REPLY_FOR`
+/// for a pass begun at the end, and the reply was never read (11 Dec 2026).
+fn reply_pass_rest(took: Option<Duration>) -> Duration {
+    reply_pass_rest_at(took, speed())
+}
+
+fn reply_pass_rest_at(took: Option<Duration>, speed: crate::protocol::Speed) -> Duration {
+    pass_rest_at(took, speed).min(MIN_PASS_GAP.max(took.unwrap_or_default()))
 }
 
 /// Whether a full pass runs now: the first for a game, then one every
@@ -1981,6 +2004,8 @@ fn run(
     // The match that just ended and when, until its reply is read (see
     // `reply_pass_wanted`).
     let mut awaiting_reply: Option<(u64, Instant)> = None;
+    // Whether the pass wanted is one for that reply (`reply_pass_rest`).
+    let mut reply_hunt = false;
     // The (match, metadata salt) pairs put to Valve when keying a reply the
     // game's history could not key, once per asking (see `key_by_endings`).
     let mut valve_asked: Vec<(u64, u32)> = Vec::new();
@@ -2167,13 +2192,18 @@ fn run(
         let players_pass_asked =
             want_for_players && !player_pass_waits(seating_from.map(|at| at.elapsed()), sweeping);
         let asked = want_pass || players_pass_asked;
-        if pass_due(
-            last_pass.map(|at| at.elapsed()),
-            asked,
-            full_match,
-            last_pass_took,
-            idle_every(quiet_passes),
-        ) {
+        let due = if reply_hunt {
+            last_pass.is_none_or(|at| at.elapsed() >= reply_pass_rest(last_pass_took))
+        } else {
+            pass_due(
+                last_pass.map(|at| at.elapsed()),
+                asked,
+                full_match,
+                last_pass_took,
+                idle_every(quiet_passes),
+            )
+        };
+        if due {
             let reason_now = if asked { pass_reason } else { "the schedule" };
             let quiet = Background::begin();
             let started = Instant::now();
@@ -2928,7 +2958,8 @@ fn run(
         let match_on = rules_now.map_or(seated, |r| r.state == STATE_IN_PROGRESS);
         let held = awaiting_reply
             .is_some_and(|(id, _)| kept_replies.as_ref().is_some_and(|kept| kept.holds_reply_for(id)));
-        if reply_pass_wanted(waiting, &replied, match_on, held) {
+        reply_hunt = reply_pass_wanted(waiting, &replied, match_on, held);
+        if reply_hunt {
             want_pass = true;
             pass_reason = "waiting on Valve's reply";
         } else if waiting.is_some_and(|(_, gap)| gap >= REPLY_FOR)
@@ -3039,13 +3070,13 @@ fn run(
                         info!("Game memory: match {} listed as played, from the game's own end", end.match_id);
                     }
                     // Valve's reply for the match comes in the next minute
-                    // or so: look for it now, not when the lobby empties or
-                    // the schedule comes round (that took 2 minutes).
+                    // or so: look for it from `REPLY_FIRST_LOOK` on, not when
+                    // the lobby empties or the schedule comes round (that
+                    // took 2 minutes), and not at once, before the game has
+                    // it (`reply_pass_wanted`).
                     if !replied.contains(&end.match_id) && awaiting_reply.is_none_or(|(id, _)| id != end.match_id) {
                         awaiting_reply = Some((end.match_id, Instant::now()));
                     }
-                    want_pass = true;
-                    pass_reason = "the game ended the match";
                 }
                 game_state_seen = Some(now);
             }
@@ -3258,6 +3289,27 @@ mod tests {
     use super::*;
     use crate::view::KEEP_ENDED_FOR;
 
+    /// 11 Dec 2026, a PC short of memory: the pass after match 152322122
+    /// ended took 67 s, and the next began 264 s later, past `REPLY_FOR`.
+    /// While the reply is looked for, the rest is at most the last pass's
+    /// length, so a 67 s pass begun 12 s after the end has the next begin
+    /// 146 s after it, with time for a third.
+    #[test]
+    fn a_slow_pc_looks_for_the_reply_more_than_once() {
+        use crate::protocol::Speed;
+        let secs = Duration::from_secs;
+        assert_eq!(pass_rest_at(Some(secs(67)), Speed::Balanced), secs(268), "in a match");
+        assert_eq!(reply_pass_rest_at(Some(secs(67)), Speed::Balanced), secs(67));
+        assert_eq!(reply_pass_rest_at(Some(secs(130)), Speed::Slow), secs(130));
+        assert_eq!(reply_pass_rest_at(Some(secs(8)), Speed::Balanced), MIN_PASS_GAP, "a quick PC as before");
+        assert_eq!(reply_pass_rest_at(Some(secs(23)), Speed::Fast), MIN_PASS_GAP);
+        assert_eq!(reply_pass_rest_at(None, Speed::Slow), MIN_PASS_GAP);
+        let first = REPLY_FIRST_LOOK + secs(67);
+        let second = first + reply_pass_rest_at(Some(secs(67)), Speed::Balanced);
+        assert!(second < REPLY_FOR, "a second look inside the window: {second:?}");
+        assert!(reply_pass_wanted(Some((152_322_122, second)), &[], false, false));
+    }
+
     #[test]
     fn a_failed_build_read_keeps_the_build_of_the_same_seat_only() {
         let mut last = seated(1_000_001, 2, 6, true);
@@ -3458,6 +3510,8 @@ mod tests {
         let secs = Duration::from_secs;
         assert!(pass_due(None, false, false, None, IDLE_PASS_EVERY), "a new game's first pass");
         assert!(reply_pass_wanted(Some((105_808_982, secs(20))), &[], false, false), "the match just ended");
+        assert!(!reply_pass_wanted(Some((152_322_122, secs(6))), &[], false, false), "before the game holds the reply");
+        assert!(reply_pass_wanted(Some((152_322_122, secs(12))), &[], false, false), "the first look");
         assert!(!reply_pass_wanted(Some((105_808_982, secs(20))), &[105_808_982], false, false), "its reply is read");
         assert!(!reply_pass_wanted(Some((105_808_982, secs(300))), &[], false, false), "gave up after five minutes");
         assert!(!reply_pass_wanted(None, &[], false, false), "no match ended");
