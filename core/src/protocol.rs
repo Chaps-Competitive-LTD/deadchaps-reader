@@ -95,4 +95,46 @@ mod tests {
         let line = serde_json::to_string(&FromReader::View(Box::new(view.clone()))).unwrap();
         assert_eq!(serde_json::from_str::<FromReader>(&line).unwrap(), FromReader::View(Box::new(view)));
     }
+
+    #[test]
+    fn our_ult_and_damage_cross_the_wire_in_us_live_only() {
+        use crate::players::{MatchPlayer, Ult};
+        use crate::view::UsLive;
+        let us = MatchPlayer {
+            account_id: 1,
+            name: "x".into(),
+            team: 2,
+            slot: 0,
+            hero_id: 13,
+            level: 10,
+            net_worth: 9000,
+            kills: 3,
+            deaths: 1,
+            assists: 2,
+            rank_badge: None,
+            lane: None,
+            entity_index: None,
+            game_time: Some(600.0),
+            is_us: true,
+            ult: Some(Ult { trained: true, start_ms: 500_000, end_ms: 590_000 }),
+            hero_damage: Some(12_345),
+            hero_build: None,
+        };
+        let view = MemoryView {
+            us_live: Some(UsLive::of(&us, std::time::Duration::from_secs(1))),
+            match_players: vec![us],
+            ..MemoryView::default()
+        };
+        let line = serde_json::to_string(&FromReader::View(Box::new(view))).unwrap();
+        let FromReader::View(back) = serde_json::from_str(&line).unwrap() else { panic!("a view") };
+        // The player list still leaves them out (the site and the page get it).
+        assert_eq!((back.match_players[0].ult, back.match_players[0].hero_damage), (None, None));
+        assert_eq!(
+            back.us_live,
+            Some(UsLive { ult: Some((500_000, 590_000)), hero_damage: Some(12_345), game_time: Some(600.0), every_ms: 1000 })
+        );
+        // An older reader's view, without it, still reads.
+        let old: MemoryView = serde_json::from_str(r#"{"attached":true}"#).unwrap();
+        assert_eq!(old.us_live, None);
+    }
 }

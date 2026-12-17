@@ -165,6 +165,40 @@ pub struct MemoryView {
     /// Steam friends' rich presence as the game holds it, only for friends
     /// whose record was seen changing lately (see `friends_presence`).
     pub friends_presence: Vec<FriendPresence>,
+    /// Our own player's ultimate, hero damage and game time, for the app's
+    /// auto clips alone. The player list leaves these out (the game hides
+    /// live hero damage), so until reader 1.0.26 the app never had them and
+    /// no ultimate was ever clipped. The app strips this before the page sees
+    /// the view. None outside a match and from older readers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub us_live: Option<UsLive>,
+}
+
+/// What the clips need of our player that the player list leaves out (see
+/// `MemoryView::us_live`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UsLive {
+    /// The ultimate's cooldown start and end, in ms of game time.
+    pub ult: Option<(u32, u32)>,
+    pub hero_damage: Option<u32>,
+    /// The game time (seconds) our object had when read.
+    pub game_time: Option<f32>,
+    /// How often the reader rereads our counters during a match, in ms:
+    /// a kill reaches the app at most this long (and a tick) after it
+    /// happens.
+    pub every_ms: u32,
+}
+
+impl UsLive {
+    pub fn of(us: &MatchPlayer, every: std::time::Duration) -> Self {
+        Self {
+            ult: us.ult.map(|u| (u.start_ms, u.end_ms)),
+            hero_damage: us.hero_damage,
+            game_time: us.game_time,
+            every_ms: u32::try_from(every.as_millis()).unwrap_or(u32::MAX),
+        }
+    }
 }
 
 /// How long after the queue was last seen a match is taken to be loading.

@@ -1,5 +1,10 @@
 # DeadChaps reader
 
+## 1.0.26
+
+- During a match the reader checks your kills, deaths, assists and ultimate every second instead of every five, and only tells the app when one of them changes, so auto clips catch the moment sooner.
+- Sends the app your ultimate and hero damage for auto clips on their own. They stay out of the player list, so the app and DeadChaps never show your live damage.
+
 ## 1.0.25
 
 - Your matches reach DeadChaps quicker on PCs short of memory. After a match the reader now waits a few seconds for Valve's details to arrive before it looks, and keeps looking a couple more times, where a slow PC used to get one early look and then give up.

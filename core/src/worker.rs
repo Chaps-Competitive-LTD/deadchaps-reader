@@ -6,8 +6,8 @@
 
 use super::friends_presence;
 use super::view::{
-    EndedMatch, GameEnd, KEEP_ENDED, MemoryView, Objectives, PARTY_MAX, SPECTATORS, load_ended, match_leftover,
-    party_shaped, reads_as,
+    EndedMatch, GameEnd, KEEP_ENDED, MemoryView, Objectives, PARTY_MAX, SPECTATORS, UsLive, load_ended,
+    match_leftover, party_shaped, reads_as,
 };
 use crate::game_process::game_pid;
 use super::players::{self, MatchPlayer, Offsets};
@@ -72,6 +72,11 @@ const WATCH_EVERY: Duration = Duration::from_secs(20);
 /// them. That is a few kilobytes, cheap enough to run every few seconds so a
 /// kill shows soon after it happens.
 const PLAYERS_EVERY: Duration = Duration::from_secs(5);
+/// While our player is in a match, the players are re-read this often
+/// between turns, so a kill, death or cast reaches the clips about a second
+/// after it happens rather than up to `PLAYERS_EVERY` later, for auto clips'
+/// timing. A few kilobytes each.
+const QUICK_EVERY: Duration = Duration::from_secs(1);
 /// How often the process list is checked while the game is not running or
 /// will not open.
 const GAME_CHECK_EVERY: Duration = Duration::from_secs(15);
@@ -3205,7 +3210,14 @@ fn run(
             last_bar_line = bar_line;
         }
         let steam_id = steam_account();
+        let quick = quick_looks_wanted(match_on, seated, us_read, player_spots.len());
+        let us_live = match_players
+            .iter()
+            .find(|p| p.is_us)
+            .filter(|_| running_or_playing)
+            .map(|us| UsLive::of(us, if quick { QUICK_EVERY } else { PLAYERS_EVERY }));
         publish(&|v| {
+            v.us_live = us_live;
             v.objectives = objectives;
             v.match_running = running_or_playing;
             if !entries.is_empty() {
@@ -3277,8 +3289,77 @@ fn run(
         let players_now = lock(&shared.view).match_players.len();
         at_once = our_account.is_some()
             && sweep_at_once(sign_now, players_now, sweep_ran || pass_ran, last_whole_took);
-        shared.wait(next_turn_in(at_once, follow_up_at, Instant::now()));
+        let rest = next_turn_in(at_once, follow_up_at, Instant::now());
+        if !quick {
+            shared.wait(rest);
+            continue;
+        }
+        // The rest spent in quick looks: our counters every second, sent on
+        // only when a kill, death, assist or cast changed. Anything else a
+        // turn does (who is seated, the sweeps, the passes) waits for the
+        // turn, as before.
+        let turn_at = Instant::now() + rest;
+        let generation = lock(&shared.control).generation;
+        loop {
+            let left = turn_at.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            shared.wait(left.min(QUICK_EVERY));
+            let control = *lock(&shared.control);
+            if control.stop || control.generation != generation || Instant::now() >= turn_at {
+                break;
+            }
+            let fresh = reread_players(|a, b| process.read(a, b), &player_spots, our_account);
+            let published = lock(&shared.view).match_players.clone();
+            if let Some(players) = quick_counters(&published, &fresh) {
+                let live = players.iter().find(|p| p.is_us).map(|us| UsLive::of(us, QUICK_EVERY));
+                publish(&|v| {
+                    v.match_players.clone_from(&players);
+                    v.us_live = live;
+                });
+            }
+        }
     }
+}
+
+/// Whether a turn's rest is spent in quick looks (`QUICK_EVERY`): a match
+/// being played, our player seated in it and read, and spots to read.
+fn quick_looks_wanted(match_on: bool, seated: bool, us_read: bool, spots: usize) -> bool {
+    match_on && seated && us_read && spots > 0
+}
+
+/// The published players with what a quick look read (`fresh`) laid on, each
+/// matched by account, team, slot and hero. None when no kill, death, assist
+/// or cast of ours changed, so a quiet second sends the app nothing. A count
+/// that went down is a misread (a freed object, a seat reused) and is never
+/// laid on.
+fn quick_counters(published: &[MatchPlayer], fresh: &[(usize, MatchPlayer)]) -> Option<Vec<MatchPlayer>> {
+    let mut out = published.to_vec();
+    let mut moved = false;
+    for p in &mut out {
+        let Some((_, f)) = fresh
+            .iter()
+            .find(|(_, f)| f.account_id == p.account_id && f.team == p.team && f.slot == p.slot && f.hero_id == p.hero_id)
+        else {
+            continue;
+        };
+        if f.kills < p.kills || f.deaths < p.deaths || f.assists < p.assists {
+            continue;
+        }
+        let cast = p.is_us && f.ult.is_some() && f.ult != p.ult;
+        moved |= f.kills != p.kills || f.deaths != p.deaths || f.assists != p.assists || cast;
+        p.kills = f.kills;
+        p.deaths = f.deaths;
+        p.assists = f.assists;
+        p.net_worth = f.net_worth;
+        if p.is_us {
+            p.ult = f.ult.or(p.ult);
+            p.hero_damage = f.hero_damage.or(p.hero_damage);
+            p.game_time = f.game_time.or(p.game_time);
+        }
+    }
+    moved.then_some(out)
 }
 
 #[cfg(test)]
@@ -3755,7 +3836,7 @@ mod tests {
         assert!(AT_ONCE_BY < PLAYERS_EVERY, "the sweep at the sign is over before the one a loop after");
     }
 
-    fn seated(account_id: u32, team: u8, slot: u8, is_us: bool) -> MatchPlayer {
+    pub(super) fn seated(account_id: u32, team: u8, slot: u8, is_us: bool) -> MatchPlayer {
         MatchPlayer {
             account_id,
             name: format!("p{account_id}"),
@@ -5074,5 +5155,58 @@ mod slow_pc_tests {
         assert!(players_pass_still_wanted(true, false, false, true, 0), "no sweep this turn");
         assert!(players_pass_still_wanted(true, true, true, true, 0), "the history still owed");
         assert!(!players_pass_still_wanted(false, true, false, false, 5), "nothing asked");
+    }
+
+    #[test]
+    fn a_quick_look_sends_a_kill_and_nothing_else() {
+        let mut us = super::tests::seated(1, 2, 0, true);
+        us.ult = Some(players::Ult { trained: true, start_ms: 100_000, end_ms: 190_000 });
+        us.hero_damage = Some(5_000);
+        let foe = super::tests::seated(9, 3, 0, false);
+        let published = vec![us.clone(), foe.clone()];
+        // Damage and souls moved, nobody died: nothing to send.
+        let mut quiet = us.clone();
+        quiet.hero_damage = Some(5_400);
+        quiet.net_worth = 300;
+        assert_eq!(quick_counters(&published, &[(10, quiet), (20, foe.clone())]), None);
+        // Our kill, and the enemy's death: sent, with our damage now.
+        let mut killed = us.clone();
+        killed.kills = 1;
+        killed.hero_damage = Some(5_900);
+        let mut died = foe.clone();
+        died.deaths = 1;
+        let sent = quick_counters(&published, &[(10, killed), (20, died)]).expect("a kill is sent");
+        assert_eq!((sent[0].kills, sent[0].hero_damage, sent[1].deaths), (1, Some(5_900), 1));
+        // A cast of our ultimate on its own is sent.
+        let mut cast = us.clone();
+        cast.ult = Some(players::Ult { trained: true, start_ms: 200_000, end_ms: 290_000 });
+        assert!(quick_counters(&published, &[(10, cast)]).is_some());
+    }
+
+    #[test]
+    fn a_quick_look_never_lays_on_a_misread() {
+        let mut us = super::tests::seated(1, 2, 0, true);
+        us.kills = 4;
+        let published = vec![us.clone()];
+        // Fewer kills than published: a freed object or a reused seat.
+        let mut fewer = us.clone();
+        fewer.kills = 0;
+        fewer.deaths = 3;
+        assert_eq!(quick_counters(&published, &[(10, fewer)]), None);
+        // Another hero in the seat is another player.
+        let mut other = us.clone();
+        other.hero_id = 8;
+        other.kills = 9;
+        assert_eq!(quick_counters(&published, &[(10, other)]), None);
+    }
+
+    #[test]
+    fn quick_looks_only_in_a_match_with_us_read() {
+        assert!(quick_looks_wanted(true, true, true, 12));
+        assert!(!quick_looks_wanted(false, true, true, 12), "the end screen");
+        assert!(!quick_looks_wanted(true, false, true, 12), "not seated");
+        assert!(!quick_looks_wanted(true, true, false, 12), "our player not read");
+        assert!(!quick_looks_wanted(true, true, true, 0), "no spots");
+        assert!(QUICK_EVERY < PLAYERS_EVERY);
     }
 }
