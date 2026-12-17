@@ -82,6 +82,16 @@ const IDENTITY_READ: usize = IDENTITY_NEXT + 8;
 const MAX_ENTITIES: usize = 0x8000;
 const NO_HANDLE: u32 = 0xFFFF_FFFF;
 
+/// The handle of the hero pawn the player object at `at` controls
+/// (`m_hHeroPawn`), None while it has none. A spectator's camera names the
+/// hero it follows by this handle ([`crate::watching`]).
+pub fn hero_pawn_handle(read: impl Fn(usize, &mut [u8]) -> usize, at: usize) -> Option<u32> {
+    let mut b = [0_u8; 4];
+    (read(at + HERO_PAWN, &mut b) == 4)
+        .then(|| u32::from_le_bytes(b))
+        .filter(|h| *h != NO_HANDLE && *h != 0)
+}
+
 /// The game time on the controller: a float in seconds, rising one second a
 /// second (measured on the live game).
 pub const GAME_TIME: usize = 0x3C0;
@@ -115,6 +125,18 @@ const ULT_START: usize = 0x80;
 const ULT_END: usize = 0x84;
 const ULT_FLAGS: usize = 0x8C;
 const HERO_DAMAGE: usize = 0x90;
+// Our player's running totals, beside m_iHeroDamage in PlayerDataGlobal_t
+// (client 6891 schema, read from client.dll on disk 3 Dec 2026, the same
+// struct whose 0x90 was measured live): m_iDenies 0x68, m_iLastHits 0x6C,
+// m_iHeroHealing 0x94 (healing done, self healing included), m_iSelfHealing
+// 0x98, m_iObjectiveDamage 0x9C. A replay (match 147754097, 16 controllers,
+// 3,412 reads every 10 s) has all five only ever rising.
+const DENIES: usize = 0x68;
+const LAST_HITS: usize = 0x6C;
+const HERO_HEALING: usize = 0x94;
+const SELF_HEALING: usize = 0x98;
+const OBJECTIVE_DAMAGE: usize = 0x9C;
+const MAX_LAST_HITS: u32 = 10_000;
 /// Game time runs from the map loading; a match is well under a day.
 const MAX_GAME_TIME: f32 = 86_400.0;
 /// The longest ultimate cooldown in the game is far below this.
@@ -170,11 +192,108 @@ pub struct MatchPlayer {
     /// the match's end rather than in the player list.
     #[serde(skip)]
     pub hero_damage: Option<u32>,
+    /// Our own player's running totals, for the Lobby's Damage feed. Only
+    /// ever set on our player: other players' damage and healing stay out of
+    /// the app, as the game hides them too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<OwnTotals>,
+    /// Our own player's golden statue buffs, for the Lobby's Statue buffs
+    /// widget. Only ever set on our player, as with `own`, and on the player
+    /// a spectator watches ([`crate::watching`]), whose stats the game's own
+    /// HUD shows the spectator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statue_buffs: Option<Vec<StatueBuff>>,
     /// The build our hero is playing (`hero_build`), read for our player
     /// only. None for everyone else and when no build is picked; left out of
     /// the view then, and None from readers that never read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hero_build: Option<u32>,
+}
+
+/// One golden statue buff: the stat it adds to, as the game's EModifierValue
+/// number, and how much.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StatueBuff {
+    pub stat: u16,
+    pub value: f32,
+}
+
+// m_vecStatViewerModifierValues in PlayerDataGlobal_t (client 6891 schema, 4
+// Dec 2026): a count, then a pointer to StatViewerModifierValues_t elements
+// of 0x40 bytes, m_eValType at +0x38 (EModifierValue in its low 16 bits, the
+// rest not the enum) and m_flValue at +0x3C. Read live: a bot match on 3 Dec
+// 2026 held 15 max health, 1.5 fire rate and 0.5 cooldown reduction, three
+// level one statues (scripts/misc.vdata *_permanent_pickup); a Street Brawl
+// match on 5 Dec held three regeneration values for two seconds, which is why
+// only the statue stats are kept.
+const STAT_VIEWER: usize = 0x1F0;
+const STAT_VIEWER_STRIDE: usize = 0x40;
+const STAT_VIEWER_TYPE: usize = 0x38;
+const STAT_VIEWER_VALUE: usize = 0x3C;
+const MAX_STAT_VIEWER: u32 = 64;
+/// The EModifierValue numbers the ten statue pickups add to (client.dll's
+/// schema enumerators): spirit power, fire rate, ammo, max health, cooldown
+/// reduction, weapon damage, bullet resist, spirit resist, ability range and
+/// radius (one pickup adds both), move speed.
+pub const STATUE_STATS: [u16; 11] = [170, 96, 65, 46, 104, 20, 36, 33, 135, 138, 70];
+/// No statue stat comes near this; a larger value is not one.
+const MAX_STATUE_VALUE: f32 = 10_000.0;
+
+/// Our player's statue buffs, read through `read` (address, buffer) -> bytes
+/// read from the player data block at `data` (an address in the game). Some
+/// empty list with none picked up; None when the list does not read as one.
+pub fn statue_buffs(read: impl Fn(usize, &mut [u8]) -> usize, data: usize) -> Option<Vec<StatueBuff>> {
+    let mut head = [0_u8; 16];
+    if read(data.checked_add(STAT_VIEWER)?, &mut head) != head.len() {
+        return None;
+    }
+    let count = u32_at(&head, 0)?;
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let at = usize::try_from(u64_at(&head, 8)?).ok()?;
+    if count > MAX_STAT_VIEWER || at < 0x10000 {
+        return None;
+    }
+    let mut rows = vec![0_u8; count as usize * STAT_VIEWER_STRIDE];
+    if read(at, &mut rows) != rows.len() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for row in rows.chunks_exact(STAT_VIEWER_STRIDE) {
+        let stat = u16::try_from(u32_at(row, STAT_VIEWER_TYPE)? & 0xFFFF).ok()?;
+        let value = f32_at(row, STAT_VIEWER_VALUE)?;
+        if !value.is_finite() || value.abs() > MAX_STATUE_VALUE {
+            return None;
+        }
+        if STATUE_STATS.contains(&stat) {
+            out.push(StatueBuff { stat, value });
+        }
+    }
+    Some(out)
+}
+
+/// Our player's running totals this match, each when it reads as a count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnTotals {
+    pub hero_damage: Option<u32>,
+    pub hero_healing: Option<u32>,
+    pub self_healing: Option<u32>,
+    pub objective_damage: Option<u32>,
+    pub last_hits: Option<u32>,
+    pub denies: Option<u32>,
+}
+
+fn own_at(buf: &[u8], data: usize) -> OwnTotals {
+    let count = |at: usize, max: u32| u32_at(buf, data + at).filter(|v| *v <= max);
+    OwnTotals {
+        hero_damage: count(HERO_DAMAGE, MAX_HERO_DAMAGE),
+        hero_healing: count(HERO_HEALING, MAX_HERO_DAMAGE),
+        self_healing: count(SELF_HEALING, MAX_HERO_DAMAGE),
+        objective_damage: count(OBJECTIVE_DAMAGE, MAX_HERO_DAMAGE),
+        last_hits: count(LAST_HITS, MAX_LAST_HITS),
+        denies: count(DENIES, MAX_LAST_HITS),
+    }
 }
 
 /// A player's ultimate as the game keeps it for the scoreboard. The start
@@ -333,6 +452,8 @@ pub fn player_at(
         is_us: account_id == our_account,
         ult: ult_at(buf, data),
         hero_damage: u32_at(buf, data + HERO_DAMAGE).filter(|d| *d <= MAX_HERO_DAMAGE),
+        own: (account_id == our_account).then(|| own_at(buf, data)),
+        statue_buffs: None,
         hero_build: None,
     };
     let plausible = (MIN_TEAM..=MAX_TEAM).contains(&player.team)
@@ -365,6 +486,24 @@ pub fn entity_index(read: impl Fn(usize, &mut [u8]) -> usize, at: usize) -> Opti
     }
     let index = u16::try_from(u32::from_le_bytes(handle) & 0x7FFF).ok()?;
     (1..=MAX_PLAYER_INDEX).contains(&index).then_some(index)
+}
+
+/// Whether the player object at `at` is one the game still holds: its
+/// identity points back at it. A player object left from an earlier match
+/// can keep its fields whole after the game has let it go; measured live on
+/// 17 Dec 2026, such a leftover sat in a seat of the next spectated match,
+/// and only it failed this.
+pub fn identity_points_back(read: impl Fn(usize, &mut [u8]) -> usize, at: usize) -> bool {
+    let mut ptr = [0_u8; 8];
+    if read(at + IDENTITY_PTR, &mut ptr) != 8 {
+        return false;
+    }
+    let Ok(identity) = usize::try_from(u64::from_le_bytes(ptr)) else { return false };
+    if identity < 0x10000 {
+        return false;
+    }
+    let mut back = [0_u8; 8];
+    read(identity, &mut back) == 8 && usize::try_from(u64::from_le_bytes(back)).ok() == Some(at)
 }
 
 /// Where a controller's hero pawn was found, kept so the identity list is
@@ -584,6 +723,80 @@ mod tests {
     use super::test_object as object;
     use super::*;
 
+    /// Game memory for the statue buff reads: (address, bytes) pieces.
+    fn memory(pieces: Vec<(usize, Vec<u8>)>) -> impl Fn(usize, &mut [u8]) -> usize {
+        move |at, out: &mut [u8]| {
+            for (base, bytes) in &pieces {
+                if at >= *base && at + out.len() <= base + bytes.len() {
+                    out.copy_from_slice(&bytes[at - base..at - base + out.len()]);
+                    return out.len();
+                }
+            }
+            0
+        }
+    }
+
+    fn stat_row(kind: u32, value: f32) -> Vec<u8> {
+        let mut row = vec![0_u8; STAT_VIEWER_STRIDE];
+        row[0x30..0x34].copy_from_slice(&305_643_471_u32.to_le_bytes());
+        row[STAT_VIEWER_TYPE..STAT_VIEWER_TYPE + 4].copy_from_slice(&kind.to_le_bytes());
+        row[STAT_VIEWER_VALUE..STAT_VIEWER_VALUE + 4].copy_from_slice(&value.to_le_bytes());
+        row
+    }
+
+    fn stat_list(count: u32, at: u64) -> Vec<u8> {
+        let mut head = vec![0_u8; 16];
+        head[0..4].copy_from_slice(&count.to_le_bytes());
+        head[8..16].copy_from_slice(&at.to_le_bytes());
+        head
+    }
+
+    #[test]
+    fn statue_buffs_read_the_stat_from_the_low_half_and_keep_only_statue_stats() {
+        let data = 0x2_0000;
+        // the bot match of 3 Dec 2026 as read (the type words whole), and a
+        // Street Brawl regeneration value of 5 Dec, which is no statue's
+        let rows = [
+            stat_row(2_841_706_542, 15.0),
+            stat_row(2_598_895_712, 1.5),
+            stat_row(1_112_014_952, 0.5),
+            stat_row(0x0010_0034, 3.0),
+        ]
+        .concat();
+        let read = memory(vec![(data + STAT_VIEWER, stat_list(4, 0x5_0000)), (0x5_0000, rows)]);
+        assert_eq!(
+            statue_buffs(&read, data),
+            Some(vec![
+                StatueBuff { stat: 46, value: 15.0 },
+                StatueBuff { stat: 96, value: 1.5 },
+                StatueBuff { stat: 104, value: 0.5 },
+            ])
+        );
+    }
+
+    #[test]
+    fn statue_buffs_empty_or_unreadable() {
+        let data = 0x2_0000;
+        assert_eq!(statue_buffs(memory(vec![(data + STAT_VIEWER, stat_list(0, 0))]), data), Some(vec![]));
+        // a count no list has, a pointer into nothing, a list the read cannot reach
+        assert_eq!(statue_buffs(memory(vec![(data + STAT_VIEWER, stat_list(500, 0x5_0000))]), data), None);
+        assert_eq!(statue_buffs(memory(vec![(data + STAT_VIEWER, stat_list(2, 8))]), data), None);
+        assert_eq!(statue_buffs(memory(vec![(data + STAT_VIEWER, stat_list(2, 0x5_0000))]), data), None);
+        assert_eq!(statue_buffs(memory(vec![]), data), None);
+        // a value that is no number
+        let read = memory(vec![(data + STAT_VIEWER, stat_list(1, 0x5_0000)), (0x5_0000, stat_row(46, f32::NAN))]);
+        assert_eq!(statue_buffs(read, data), None);
+        assert_eq!(statue_buffs(memory(vec![]), usize::MAX), None);
+    }
+
+    #[test]
+    fn statue_buffs_go_out_only_when_set() {
+        let mut player = player_at(&object(7, "Seven", 2, 1, 13, 0), 0, Offsets::CURRENT, 7).expect("a player");
+        assert!(!serde_json::to_string(&player).unwrap().contains("statue_buffs"));
+        player.statue_buffs = Some(vec![StatueBuff { stat: 46, value: 15.0 }]);
+        assert!(serde_json::to_string(&player).unwrap().contains("\"statue_buffs\":[{\"stat\":46,\"value\":15.0}]"));
+    }
+
     /// The word-by-word loop the fast search replaced (to 21 Oct 2026).
     fn find_players_by_word(
         buf: &[u8],
@@ -654,6 +867,38 @@ mod tests {
                 assert!(our != 33 || fast.len() >= 3, "round {round}: the planted players were found");
             }
         }
+    }
+
+    #[test]
+    fn our_running_totals_ride_on_our_player_only() {
+        let o = Offsets::CURRENT;
+        let data = o.player_data;
+        let mut buf = object(1, "Name", 2, 3, 7, 70);
+        for (at, v) in [(HERO_HEALING, 30_343_u32), (SELF_HEALING, 30_276), (OBJECTIVE_DAMAGE, 13_868), (LAST_HITS, 249), (DENIES, 4)] {
+            buf[data + at..data + at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let ours = player_at(&buf, 0, o, 1).expect("a player");
+        assert_eq!(
+            ours.own,
+            Some(OwnTotals {
+                hero_damage: Some(23_456),
+                hero_healing: Some(30_343),
+                self_healing: Some(30_276),
+                objective_damage: Some(13_868),
+                last_hits: Some(249),
+                denies: Some(4),
+            })
+        );
+        // someone else's object: nothing of theirs
+        assert_eq!(player_at(&buf, 0, o, 2).expect("a player").own, None);
+        // published for ours, and not a key at all for anyone else
+        let json = serde_json::to_string(&ours).unwrap();
+        assert!(json.contains("\"own\":{\"hero_damage\":23456,\"hero_healing\":30343"), "{json}");
+        let theirs = serde_json::to_string(&player_at(&buf, 0, o, 2).unwrap()).unwrap();
+        assert!(!theirs.contains("own") && !theirs.contains("23456"), "{theirs}");
+        // a count out of shape is left unread, never the player
+        buf[data + LAST_HITS..data + LAST_HITS + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(player_at(&buf, 0, o, 1).unwrap().own.unwrap().last_hits, None);
     }
 
     #[test]
@@ -1120,5 +1365,25 @@ mod tests {
         let mut rejected = Vec::new();
         assert!(find_players_watching(&buf, o, 1, &[44], &mut rejected).is_empty());
         assert_eq!(rejected.len(), 1);
+    }
+
+    #[test]
+    fn a_player_object_is_live_while_its_identity_points_back() {
+        // object at 0x1000, its identity pointer at +0x10 -> 0x90000
+        let read = |back: usize| {
+            move |a: usize, b: &mut [u8]| -> usize {
+                let word: u64 = match a {
+                    0x1010 => 0x9_0000,
+                    0x9_0000 => back as u64,
+                    _ => return 0,
+                };
+                b.copy_from_slice(&word.to_le_bytes()[..b.len()]);
+                b.len()
+            }
+        };
+        assert!(identity_points_back(read(0x1000), 0x1000));
+        // a leftover: its identity now belongs to another object
+        assert!(!identity_points_back(read(0x5000), 0x1000));
+        assert!(!identity_points_back(read(0x1000), 0x2000));
     }
 }

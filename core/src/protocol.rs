@@ -6,7 +6,11 @@
 //! whether Valve's CDN has a replay's metadata file, it asks the app
 //! ([`FromReader::AskValve`]), and the app answers ([`ToReader::Valve`]).
 
+use crate::damage::Damage;
+use crate::perf::Perf;
+use crate::structures::Structures;
 use crate::view::{EndedMatch, MemoryView};
+use crate::watching::Watching;
 use serde::{Deserialize, Serialize};
 
 /// Bumped when a message changes shape; the app refuses a reader that
@@ -48,6 +52,24 @@ pub enum ToReader {
     SetSpeed(Speed),
     /// The answer to [`FromReader::AskValve`].
     Valve { id: u64, has: bool },
+    /// Whether the app shows the frame rate or ping anywhere: while true the
+    /// reader sends [`FromReader::Perf`] once a second. A reader older than
+    /// this message logs it as not understood and sends none.
+    WantPerf(bool),
+    /// Whether the app shows the hits we deal and take anywhere: while true
+    /// the reader sends [`FromReader::Damage`] as hits land. A reader older
+    /// than this message logs it as not understood and sends none.
+    WantDamage(bool),
+    /// Whether the app shows the objectives that stand and fall anywhere:
+    /// while true the reader sends [`FromReader::Structures`] during a match
+    /// each time one changes. A reader older than this message logs it as
+    /// not understood and sends none.
+    WantStructures(bool),
+    /// Whether the app shows anything a spectated match can fill: while true
+    /// the reader looks for a match watched without a seat and sends
+    /// [`FromReader::Watching`] each time it changes. A reader older than
+    /// this message logs it as not understood and sends none.
+    WantWatching(bool),
     /// Close the game and exit. The reader exits when stdin closes too.
     Stop,
 }
@@ -65,6 +87,19 @@ pub enum FromReader {
     /// Whether Valve's CDN has the metadata file at `url`, answered with
     /// [`ToReader::Valve`] and the same id.
     AskValve { id: u64, url: String },
+    /// A frame rate and ping reading, once a second while the app asks
+    /// ([`ToReader::WantPerf`]).
+    Perf(Perf),
+    /// Our damage totals by source and the hits since the last one, each
+    /// time there are new hits while the app asks ([`ToReader::WantDamage`]).
+    Damage(Damage),
+    /// Both teams' objectives and every fall of the match, each time one
+    /// changes while the app asks ([`ToReader::WantStructures`]).
+    Structures(Structures),
+    /// The match spectated and the player followed, each time either
+    /// changes while the app asks ([`ToReader::WantWatching`]); None once no
+    /// match is watched.
+    Watching(Option<Box<Watching>>),
 }
 
 #[cfg(test)]
@@ -79,6 +114,27 @@ mod tests {
         assert_eq!(serde_json::from_str::<ToReader>(r#"{"set_speed":"slow"}"#).unwrap(), ToReader::SetSpeed(Speed::Slow));
         assert_eq!(serde_json::from_str::<ToReader>(r#"{"set_speed":"light"}"#).unwrap(), ToReader::SetSpeed(Speed::Slow));
         assert_eq!(serde_json::to_string(&Speed::Slow).unwrap(), r#""slow""#);
+        assert_eq!(serde_json::to_string(&ToReader::WantPerf(true)).unwrap(), r#"{"want_perf":true}"#);
+        assert_eq!(serde_json::to_string(&ToReader::WantDamage(true)).unwrap(), r#"{"want_damage":true}"#);
+        assert_eq!(serde_json::to_string(&ToReader::WantStructures(true)).unwrap(), r#"{"want_structures":true}"#);
+        assert_eq!(serde_json::to_string(&ToReader::WantWatching(true)).unwrap(), r#"{"want_watching":true}"#);
+        assert_eq!(serde_json::to_string(&FromReader::Watching(None)).unwrap(), r#"{"watching":null}"#);
+        assert_eq!(
+            serde_json::to_string(&FromReader::Watching(Some(Box::new(Watching { account_id: 7, players: Vec::new(), objectives: None })))).unwrap(),
+            r#"{"watching":{"account_id":7,"players":[]}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&FromReader::Structures(Structures::default())).unwrap(),
+            r#"{"structures":{"run":0,"clock":0.0,"sides":[{"team":0,"mask":0,"alive":null,"max":null,"flex":null},{"team":0,"mask":0,"alive":null,"max":null,"flex":null}],"falls":[],"rifts":[],"buffs":[],"us":null}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&FromReader::Damage(Damage { run: 2, clock: 2362.5, sources: Vec::new(), hits: Vec::new() })).unwrap(),
+            r#"{"damage":{"run":2,"clock":2362.5,"sources":[],"hits":[]}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&FromReader::Perf(Perf { fps: 255.5, worst_ms: 9.5, ping_ms: Some(13) })).unwrap(),
+            r#"{"perf":{"fps":255.5,"worst_ms":9.5,"ping_ms":13}}"#
+        );
         assert_eq!(
             serde_json::to_string(&ToReader::Valve { id: 3, has: false }).unwrap(),
             r#"{"valve":{"id":3,"has":false}}"#
@@ -118,6 +174,8 @@ mod tests {
             is_us: true,
             ult: Some(Ult { trained: true, start_ms: 500_000, end_ms: 590_000 }),
             hero_damage: Some(12_345),
+            own: None,
+            statue_buffs: None,
             hero_build: None,
         };
         let view = MemoryView {

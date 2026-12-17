@@ -94,6 +94,12 @@ impl GameProcess {
         layout(&maps)
     }
 
+    /// Where Wine mapped the module `name` (`engine2.dll`): from the first
+    /// to the last mapping of that file in `/proc/<pid>/maps`.
+    pub fn module(&self, name: &str) -> Option<Region> {
+        module_in(&fs::read_to_string(format!("/proc/{}/maps", self.pid)).ok()?, name)
+    }
+
     /// Reads up to `buf.len()` bytes at `addr`. Returns how many were read;
     /// 0 when the memory is gone.
     pub fn read(&self, addr: usize, buf: &mut [u8]) -> usize {
@@ -154,7 +160,7 @@ pub fn layout(maps: &str) -> String {
             big.push((size, format!("{} {} MB {}", ["", "too big", "file", "shared", "special", ""][kind], size >> 20, short)));
         }
     }
-    big.sort_by(|a, b| b.0.cmp(&a.0));
+    big.sort_by_key(|b| std::cmp::Reverse(b.0));
     let summary: Vec<String> = kinds
         .iter()
         .map(|(label, count, bytes)| format!("{label} {count} ({} MB)", bytes >> 20))
@@ -181,6 +187,23 @@ fn too_big_in(maps: &str) -> Vec<Region> {
                 .then_some(Region { base: start, size })
         })
         .collect()
+}
+
+/// The span of every mapping whose file is named `name`, any case.
+pub fn module_in(maps: &str, name: &str) -> Option<Region> {
+    let mut span: Option<(usize, usize)> = None;
+    for line in maps.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(range), Some(path)) = (parts.next(), parts.nth(4)) else { continue };
+        let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        if !file.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        let Some((a, b)) = range.split_once('-') else { continue };
+        let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) else { continue };
+        span = Some(span.map_or((a, b), |(lo, hi)| (lo.min(a), hi.max(b))));
+    }
+    span.map(|(lo, hi)| Region { base: lo, size: hi - lo })
 }
 
 pub fn parse_maps(maps: &str) -> Vec<Region> {
@@ -272,6 +295,19 @@ fn receive_fd(socket: RawFd) -> Result<RawFd, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_module_spans_every_mapping_of_its_file() {
+        let maps = "\
+6ffff0000000-6ffff0001000 r--p 00000000 103:02 77 /games/Deadlock/game/bin/win64/engine2.dll
+6ffff0001000-6ffff0500000 r-xp 00001000 103:02 77 /games/Deadlock/game/bin/win64/engine2.dll
+6ffff0500000-6ffff0900000 rw-p 00000000 00:00 0
+6ffff0900000-6ffff0a00000 rw-p 00500000 103:02 77 /games/Deadlock/game/bin/win64/ENGINE2.DLL
+6ffff1000000-6ffff1001000 r--p 00000000 103:02 78 /games/Deadlock/game/bin/win64/engine2.dll.bak
+";
+        assert_eq!(module_in(maps, "engine2.dll"), Some(Region { base: 0x6fff_f000_0000, size: 0xa0_0000 }));
+        assert_eq!(module_in(maps, "client.dll"), None);
+    }
 
     #[test]
     fn the_games_heap_regions_and_nothing_else() {

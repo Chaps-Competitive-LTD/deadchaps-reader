@@ -55,6 +55,17 @@ const WINNER: usize = 0xC0;
 // Amber's rejuvenator expiry time sat where Sapphire's credits were read, and
 // a time is not a count, so the object was not found while one was set.
 const BOSS_KILLS: usize = 0x228;
+/// The Unstable Rift ("Koth" in the game's files), client schema of 14 Dec
+/// 2026: `m_nKothScoringTeam`, `m_timeKothScoring` and
+/// `m_timeKothCashInStarted`, then a time the schema does not name. Watched
+/// through one rift at a read a second (game times): with none they read the
+/// last scorer and when, 0 and 0; as its warning began, -1, 0, 1235.47 and the
+/// largest float; 25 s on as it opened, -1, 0, 1260.34 and 1320.34; as a team
+/// took it, 2, 1292.91, 1260.34 and 1320.34; then 2, 1292.91, 0 and 0.
+const RIFT_TEAM: usize = 0x1F0;
+const RIFT_SCORED: usize = 0x1F4;
+const RIFT_BEGAN: usize = 0x1F8;
+const RIFT_ENDS: usize = 0x1FC;
 /// The rejuvenator credits each team holds: `m_iAmberRejuvCount` and
 /// `m_iSapphireRejuvCount` in the client schema of client 6891. Each
 /// heavy hit on the dropped rejuvenator banks one credit for the hitter's
@@ -105,6 +116,26 @@ const MIN_CLOCK: f32 = -300.0;
 /// A match is well under a day of game time.
 const MAX_GAME_TIME: f32 = 86_400.0;
 
+/// The Unstable Rift as the rules hold it. Times are game times.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Rift {
+    /// The team that last took one and when; None from a rift's warning
+    /// until it is taken.
+    pub scored: Option<(u8, f32)>,
+    /// When the rift's present spell began, its warning and then its open
+    /// spell; None while there is no rift.
+    pub began: Option<f32>,
+    /// When the open spell ends; None through the warning.
+    pub ends: Option<f32>,
+}
+
+fn rift(obj: &[u8]) -> Rift {
+    let time = |off| f32_at(obj, off).filter(|t| *t > 0.0 && *t < MAX_GAME_TIME);
+    let team = u32_at(obj, RIFT_TEAM).and_then(|t| u8::try_from(t).ok()).filter(|t| (2..=3).contains(t));
+    let began = time(RIFT_BEGAN);
+    Rift { scored: team.zip(time(RIFT_SCORED)), began, ends: began.and(time(RIFT_ENDS)) }
+}
+
 /// What the timers need from the rules.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rules {
@@ -118,6 +149,7 @@ pub struct Rules {
     pub winner: Option<u8>,
     /// Match clock time the mid boss next spawns; 0 before its first kill.
     pub next_boss: f32,
+    pub rift: Rift,
 }
 
 impl Rules {
@@ -190,6 +222,21 @@ pub fn match_clock(now: f32, game_start: f32, clock: Option<Clock>) -> (f32, boo
         // A pause only ever puts the clock behind the simple one.
         Some(c) if c.at(now) <= simple + 1.0 => (c.at(now), c.frozen),
         _ => (simple, false),
+    }
+}
+
+/// The match clock at a game time `t` that may be past, for stamping what
+/// the game dates in game time (a buff's start, a rift taken): the game's
+/// own clock counted on or back from where it was last set, held at its
+/// value from then on while frozen, else the game time since the start.
+pub fn match_clock_at(t: f32, game_start: f32, clock: Option<Clock>) -> f32 {
+    let simple = t - game_start;
+    match clock {
+        Some(c) => {
+            let own = if c.frozen && t >= c.game_time { c.value } else { c.value + (t - c.game_time) };
+            if own <= simple + 1.0 { own } else { simple }
+        }
+        None => simple,
     }
 }
 
@@ -280,6 +327,7 @@ pub fn parse(obj: &[u8]) -> Option<Rules> {
         rejuv: [u32_at(obj, AMBER_REJUV)?, u32_at(obj, SAPPHIRE_REJUV)?],
         winner: u32_at(obj, WINNER).and_then(|w| u8::try_from(w).ok()).filter(|w| (2..=3).contains(w)),
         next_boss: f32_at(obj, NEXT_BOSS)?,
+        rift: rift(obj),
     };
     let mode = u32_at(obj, MATCH_MODE)?;
     let players = u32_at(obj, PLAYERS)?;
@@ -479,6 +527,40 @@ mod tests {
         assert!((second.at(104_274.0 / 64.0) - 1530.719).abs() < 0.02);
         // The second kill, game time 1527.4: next spawn 1788.641 is 6:00 on.
         assert!((1788.641 - second.at(1527.4) - 359.8).abs() < 0.2);
+    }
+
+    #[test]
+    fn a_past_game_time_is_dated_on_the_match_clock() {
+        // before any pause the countdown's clock (-30 at its tick) runs ahead: the simple one is it
+        let pre = parse_clock(&tail(-1, 303, -30.0, 0.0));
+        assert!((match_clock_at(1292.91, 39.5, pre) - 1253.41).abs() < 0.01);
+        // set at 142.609 at tick 14490 (game time 226.4): counted on, and back
+        let set = parse_clock(&tail(-1, 14490, 142.609, 0.0));
+        assert!((match_clock_at(326.4, 57.97, set) - 242.609).abs() < 0.01);
+        assert!((match_clock_at(200.0, 57.97, set) - 116.2).abs() < 0.02);
+        // frozen: nothing after the pause began is later than its clock
+        let paused = parse_clock(&tail(3, 12837, 142.609, 0.0));
+        assert!((match_clock_at(215.0, 57.97, paused) - 142.609).abs() < 0.01);
+        assert!((match_clock_at(190.0, 57.97, paused) - 132.03).abs() < 0.02);
+        assert!((match_clock_at(100.0, 58.0, None) - 42.0).abs() < 0.01);
+    }
+
+    /// The rift fields as read through one rift in match 154109771.
+    #[test]
+    fn the_rift_reads_through_its_warning_its_open_spell_and_its_taking() {
+        let obj = |team: i32, scored: f32, began: f32, ends: f32| {
+            let mut o = vec![0_u8; READ_BYTES];
+            o[RIFT_TEAM..RIFT_TEAM + 4].copy_from_slice(&team.to_le_bytes());
+            o[RIFT_SCORED..RIFT_SCORED + 4].copy_from_slice(&scored.to_le_bytes());
+            o[RIFT_BEGAN..RIFT_BEGAN + 4].copy_from_slice(&began.to_le_bytes());
+            o[RIFT_ENDS..RIFT_ENDS + 4].copy_from_slice(&ends.to_le_bytes());
+            o
+        };
+        assert_eq!(rift(&obj(3, 780.875, 0.0, 0.0)), Rift { scored: Some((3, 780.875)), began: None, ends: None });
+        assert_eq!(rift(&obj(-1, 0.0, 1235.47, f32::MAX)), Rift { scored: None, began: Some(1235.47), ends: None });
+        assert_eq!(rift(&obj(-1, 0.0, 1260.34, 1320.34)), Rift { scored: None, began: Some(1260.34), ends: Some(1320.34) });
+        assert_eq!(rift(&obj(2, 1292.91, 1260.34, 1320.34)), Rift { scored: Some((2, 1292.91)), began: Some(1260.34), ends: Some(1320.34) });
+        assert_eq!(rift(&obj(0, 0.0, 0.0, 0.0)), Rift::default());
     }
 
     #[test]

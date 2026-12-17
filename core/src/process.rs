@@ -49,6 +49,7 @@ pub fn resident_runs(pages: impl IntoIterator<Item = (usize, bool)>) -> Vec<Regi
 /// A handle with query and read rights only. Closed on drop.
 pub struct GameProcess {
     handle: HANDLE,
+    pid: u32,
 }
 
 // The handle is only a kernel reference; reads through it do not care which
@@ -65,7 +66,7 @@ impl GameProcess {
             // SAFETY: plain Win32 call; a null handle is checked below.
             let handle = unsafe { OpenProcess(rights, 0, pid) };
             if !handle.is_null() {
-                return Some(Self { handle });
+                return Some(Self { handle, pid });
             }
         }
         None
@@ -158,6 +159,38 @@ impl GameProcess {
             }
         }
         out
+    }
+
+    /// Where the game loaded the module `name` (`engine2.dll`), from a
+    /// Toolhelp snapshot of its module list: no read of the game's memory.
+    pub fn module(&self, name: &str) -> Option<Region> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
+        };
+        // SAFETY: a snapshot of one process's modules; closed below.
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, self.pid) };
+        if snap == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        // SAFETY: a zeroed entry with its size set is what Module32FirstW takes.
+        let mut entry: MODULEENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+        let mut found = None;
+        // SAFETY: `snap` is a valid snapshot and `entry` a valid, sized entry.
+        let mut more = unsafe { Module32FirstW(snap, &raw mut entry) } != 0;
+        while more {
+            let len = entry.szModule.iter().position(|&c| c == 0).unwrap_or(entry.szModule.len());
+            if String::from_utf16_lossy(&entry.szModule[..len]).eq_ignore_ascii_case(name) {
+                found = Some(Region { base: entry.modBaseAddr as usize, size: entry.modBaseSize as usize });
+                break;
+            }
+            // SAFETY: as above.
+            more = unsafe { Module32NextW(snap, &raw mut entry) } != 0;
+        }
+        // SAFETY: closing the snapshot we opened.
+        unsafe { CloseHandle(snap) };
+        found
     }
 
     /// Reads up to `buf.len()` bytes at `addr`. Returns how many were read;

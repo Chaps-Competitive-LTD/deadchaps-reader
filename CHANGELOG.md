@@ -1,5 +1,10 @@
 # DeadChaps reader
 
+## 1.0.27
+
+- Reads the hits you deal and take, your frame rate and ping, the objectives as they stand and fall, and a match you spectate, for the app's new Lobby widgets and overlay pieces. Each is read only while the app shows something that uses it.
+- Reads your denies, last hits, healing, objective damage and the statue buffs you have picked up, for your own widgets in the Lobby.
+
 ## 1.0.26
 
 - During a match the reader checks your kills, deaths, assists and ultimate every second instead of every five, and only tells the app when one of them changes, so auto clips catch the moment sooner.

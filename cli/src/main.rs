@@ -112,6 +112,30 @@ fn run(args: Args) {
                 let _ = tx.send(Out::Line(FromReader::Salts(url.to_owned())));
             })
         },
+        on_perf: {
+            let tx = out_tx.clone();
+            std::sync::Arc::new(move |perf| {
+                let _ = tx.send(Out::Line(FromReader::Perf(perf)));
+            })
+        },
+        on_damage: {
+            let tx = out_tx.clone();
+            std::sync::Arc::new(move |damage| {
+                let _ = tx.send(Out::Line(FromReader::Damage(damage)));
+            })
+        },
+        on_structures: {
+            let tx = out_tx.clone();
+            std::sync::Arc::new(move |structures| {
+                let _ = tx.send(Out::Line(FromReader::Structures(structures)));
+            })
+        },
+        on_watching: {
+            let tx = out_tx.clone();
+            std::sync::Arc::new(move |watching: Option<deadchaps_reader::watching::Watching>| {
+                let _ = tx.send(Out::Line(FromReader::Watching(watching.map(Box::new))));
+            })
+        },
         valve_has: {
             let tx = out_tx.clone();
             let asked = Arc::clone(&asked);
@@ -148,6 +172,10 @@ fn run(args: Args) {
             Ok(ToReader::SetEnabled(on)) => memory.set_enabled(on),
             Ok(ToReader::SetAllowed(on)) => memory.set_allowed(on),
             Ok(ToReader::SetSpeed(speed)) => memory.set_speed(speed),
+            Ok(ToReader::WantPerf(on)) => memory.set_want_perf(on),
+            Ok(ToReader::WantDamage(on)) => memory.set_want_damage(on),
+            Ok(ToReader::WantStructures(on)) => memory.set_want_structures(on),
+            Ok(ToReader::WantWatching(on)) => memory.set_want_watching(on),
             Ok(ToReader::Account(id)) => *account.lock().unwrap_or_else(PoisonError::into_inner) = id,
             Ok(ToReader::AddEnded(ended)) => {
                 if memory.add_ended(ended) {

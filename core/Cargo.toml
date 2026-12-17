@@ -1,6 +1,6 @@
 [package]
 name = "deadchaps-reader-core"
-version = "1.0.26"
+version = "1.0.27"
 description = "Reads Deadlock's match state from the running game, read-only, for the DeadChaps Companion"
 license-file = "../LICENSE.md"
 edition = "2024"
@@ -14,6 +14,20 @@ name = "deadchaps_reader"
 # the reader program turns this on; the Companion app builds without it and
 # so holds no code that opens the game.
 process = ["windows-sys/Win32_System_Memory", "windows-sys/Win32_System_Diagnostics_Debug", "windows-sys/Win32_System_ProcessStatus"]
+
+# The live probes open the game, so they build only with `process`
+# (`cargo run --release --features process --example <name> -- ...`).
+[[example]]
+name = "entity_root"
+required-features = ["process"]
+
+[[example]]
+name = "spectate_entities"
+required-features = ["process"]
+
+[[example]]
+name = "spectate_time"
+required-features = ["process"]
 
 [dependencies]
 serde = { version = "1.0.228", features = ["derive"] }

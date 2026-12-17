@@ -17,7 +17,7 @@ use super::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -159,6 +159,19 @@ pub struct Hooks {
     pub on_salts: OnSalts,
     /// See `ValveHas`.
     pub valve_has: ValveHas,
+    /// Called with each frame rate and ping reading, once a second while the
+    /// app asks for them (`GameMemory::set_want_perf`).
+    pub on_perf: OnPerf,
+    /// Called with our damage totals and each new hit, while the app asks
+    /// for them (`GameMemory::set_want_damage`).
+    pub on_damage: OnDamage,
+    /// Called with both teams' objectives and the match's falls, each time
+    /// one changes while the app asks for them
+    /// (`GameMemory::set_want_structures`).
+    pub on_structures: OnStructures,
+    /// Called with the match spectated and the player followed, each time
+    /// either changes while the app asks (`GameMemory::set_want_watching`).
+    pub on_watching: OnWatching,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -173,8 +186,39 @@ struct Shared {
     control: Mutex<Control>,
     wake: Condvar,
     view: Mutex<MemoryView>,
+    /// Whether the app wants frame rate and ping readings.
+    want_perf: AtomicBool,
+    /// Whether the app wants the hits we deal and take.
+    want_damage: AtomicBool,
+    /// Whether the app wants the objectives that stand and fall.
+    want_structures: AtomicBool,
+    /// Whether the app shows anything a spectated match can fill.
+    want_watching: AtomicBool,
+    /// Our Steam account as the main thread last read it, 0 when unknown,
+    /// for the spectating thread to tell a seat of ours from a match watched.
+    our_account: AtomicU32,
+    /// The match being played, for the objectives thread; None out of one.
+    playing: Mutex<Option<Playing>>,
+    /// The match being spectated, as the objectives thread takes it when no
+    /// match is played: the followed player's team and object stand for
+    /// ours. Kept by the spectating thread.
+    watched: Mutex<Option<Playing>>,
     /// Where the ended matches are kept between runs.
     ended_path: PathBuf,
+}
+
+/// What the objectives thread needs of the match being played, kept by the
+/// players' thread: with it that thread dates what it reads itself.
+#[derive(Debug, Clone, Copy)]
+struct Playing {
+    /// Where the rules object is.
+    rules: usize,
+    /// The game time our own player object last gave, and when it first
+    /// read so.
+    game_time: (f32, Instant),
+    /// Our team, and our player object's entity index.
+    team: u8,
+    us: Option<u16>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -229,7 +273,57 @@ impl GameMemory {
                 ..MemoryView::default()
             }),
             ended_path,
+            want_perf: AtomicBool::new(false),
+            want_damage: AtomicBool::new(false),
+            want_structures: AtomicBool::new(false),
+            want_watching: AtomicBool::new(false),
+            our_account: AtomicU32::new(0),
+            playing: Mutex::new(None),
+            watched: Mutex::new(None),
         });
+        {
+            let perf = Arc::clone(&shared);
+            let exe = exe.clone();
+            let on_perf = Arc::clone(&hooks.on_perf);
+            if let Err(error) =
+                thread::Builder::new().name("perf".to_owned()).spawn(move || perf_watch::run(&perf, &exe, &on_perf))
+            {
+                warn!("Frame rate: could not start: {error}");
+            }
+        }
+        {
+            let damage = Arc::clone(&shared);
+            let exe = exe.clone();
+            let on_damage = Arc::clone(&hooks.on_damage);
+            if let Err(error) = thread::Builder::new()
+                .name("damage".to_owned())
+                .spawn(move || damage_watch::run(&damage, &exe, &on_damage))
+            {
+                warn!("Damage: could not start: {error}");
+            }
+        }
+        {
+            let structures = Arc::clone(&shared);
+            let exe = exe.clone();
+            let on_structures = Arc::clone(&hooks.on_structures);
+            if let Err(error) = thread::Builder::new()
+                .name("objectives".to_owned())
+                .spawn(move || structures_watch::run(&structures, &exe, &on_structures))
+            {
+                warn!("Objectives: could not start: {error}");
+            }
+        }
+        {
+            let watching = Arc::clone(&shared);
+            let exe = exe.clone();
+            let on_watching = Arc::clone(&hooks.on_watching);
+            if let Err(error) = thread::Builder::new()
+                .name("spectating".to_owned())
+                .spawn(move || spectate_watch::run(&watching, &exe, &on_watching))
+            {
+                warn!("Spectating: could not start: {error}");
+            }
+        }
         let worker = Arc::clone(&shared);
         if let Err(error) = thread::Builder::new()
             .name("game-memory".to_owned())
@@ -252,6 +346,35 @@ impl GameMemory {
     pub fn set_speed(&self, speed: crate::protocol::Speed) {
         info!("Game memory: reading speed {speed:?}");
         set_speed(speed);
+        self.shared.change(|_| {});
+    }
+
+    /// Whether the app shows the frame rate or ping anywhere; readings are
+    /// taken only while it does.
+    pub fn set_want_perf(&self, want: bool) {
+        self.shared.want_perf.store(want, AtomicOrdering::Relaxed);
+        self.shared.change(|_| {});
+    }
+
+    /// Whether the app shows the hits we deal and take anywhere. The first
+    /// ask in a game starts the reading, which then runs for that game.
+    pub fn set_want_damage(&self, want: bool) {
+        self.shared.want_damage.store(want, AtomicOrdering::Relaxed);
+        self.shared.change(|_| {});
+    }
+
+    /// Whether the app shows the objectives that stand and fall anywhere.
+    /// The first ask in a match starts the reading, which then runs for
+    /// that match.
+    pub fn set_want_structures(&self, want: bool) {
+        self.shared.want_structures.store(want, AtomicOrdering::Relaxed);
+        self.shared.change(|_| {});
+    }
+
+    /// Whether the app shows anything a spectated match can fill; the
+    /// match watched is looked for only while it does.
+    pub fn set_want_watching(&self, want: bool) {
+        self.shared.want_watching.store(want, AtomicOrdering::Relaxed);
         self.shared.change(|_| {});
     }
 
@@ -1894,7 +2017,7 @@ fn run(
     exe: &str,
     hooks: &Hooks,
 ) {
-    let Hooks { steam_account, on_change, on_salts, valve_has } = hooks;
+    let Hooks { steam_account, on_change, on_salts, valve_has, .. } = hooks;
     // Below the game: the reader's whole-game reads take seconds of CPU, and
     // on a PC with few cores they must wait for the game, not the game for
     // them, or the game stutters.
@@ -2178,6 +2301,7 @@ fn run(
 
         // Which account is ours, so the match's players can be told apart.
         let our_account = steam_account().and_then(|id| id.parse::<u32>().ok());
+        shared.our_account.store(our_account.unwrap_or(0), AtomicOrdering::Relaxed);
         // A sign given during this turn sets `seating_from` anew.
         let sign_before = seating_from;
         let mut found = Found::default();
@@ -2716,6 +2840,14 @@ fn run(
         // Which of a lane's two players the game's top bar shows first.
         for (at, player) in &mut found.players {
             player.entity_index = players::entity_index(|a, b| process.read(a, b), *at);
+            // our own statue buffs, behind a pointer like the index; never
+            // another player's
+            if player.is_us {
+                player.statue_buffs = players::statue_buffs(
+                    |a, b| process.read(a, b),
+                    *at + Offsets::CURRENT.player_data,
+                );
+            }
         }
         found.players.retain(|(at, p)| {
             !leftovers.iter().any(|(gone, time)| gone == at && p.game_time == Some(*time))
@@ -3093,6 +3225,18 @@ fn run(
                 .then(|| super::rules::parse_clock(&b))
                 .flatten()
         });
+        {
+            let us = match_players.iter().find(|p| p.is_us);
+            let mut playing = lock(&shared.playing);
+            *playing = match (rules_at.filter(|_| rules_now.is_some()), us, our_time) {
+                (Some(rules), Some(us), Some(now)) => {
+                    // a time read again unchanged is as old as its first reading
+                    let game_time = playing.map(|p| p.game_time).filter(|(was, _)| *was == now).unwrap_or((now, Instant::now()));
+                    Some(Playing { rules, game_time, team: us.team, us: us.entity_index })
+                }
+                _ => None,
+            };
+        }
         if let (true, Some(r), Some(now)) = (seated, rules_now, our_time) {
             let clock = super::rules::match_clock(now, r.game_start, clock_now).0;
             if rejuv_seen != Some(r.rejuv) {
@@ -3322,6 +3466,15 @@ fn run(
         }
     }
 }
+
+mod damage_watch;
+mod perf_watch;
+mod spectate_watch;
+mod structures_watch;
+pub use damage_watch::OnDamage;
+pub use perf_watch::OnPerf;
+pub use spectate_watch::OnWatching;
+pub use structures_watch::OnStructures;
 
 /// Whether a turn's rest is spent in quick looks (`QUICK_EVERY`): a match
 /// being played, our player seated in it and read, and spots to read.
@@ -3855,6 +4008,8 @@ mod tests {
             is_us,
             ult: None,
             hero_damage: None,
+            own: None,
+            statue_buffs: None,
             hero_build: None,
         }
     }
@@ -4705,6 +4860,8 @@ mod tests {
             is_us: true,
             ult: None,
             hero_damage: None,
+            own: None,
+            statue_buffs: None,
             hero_build: None,
         };
         let end = MatchEnd {

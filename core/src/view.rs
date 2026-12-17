@@ -127,6 +127,11 @@ pub struct MemoryView {
     /// The players of the match the game is running, the local player among
     /// them.
     pub match_players: Vec<MatchPlayer>,
+    /// The match the player spectates, with no seat in it. The reader sends
+    /// it on its own ([`crate::protocol::FromReader::Watching`]) and the app
+    /// keeps it here, so it is never in a view the reader sends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watching: Option<crate::watching::Watching>,
     /// The game's Steam presence says a queue is running (read every twenty
     /// seconds with the hot pieces).
     pub queueing: bool,

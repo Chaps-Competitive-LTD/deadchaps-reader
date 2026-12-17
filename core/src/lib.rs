@@ -28,25 +28,30 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod damage;
 pub mod friends_presence;
 pub mod game_process;
 #[cfg(target_os = "linux")]
 pub mod grant;
+pub mod perf;
 pub mod players;
 pub mod presence_probe;
 pub mod procs;
 pub mod protocol;
 pub mod rules;
 pub mod salts_probe;
+pub mod structures;
 pub(crate) mod scan;
 #[cfg(feature = "process")]
 mod store;
 pub mod view;
+pub mod watching;
+pub mod entities;
 
 /// The game's process, opened with read rights alone. Only in the reader
 /// program (feature `process`): the Companion app links none of it.
 #[cfg(all(feature = "process", windows))]
-mod process;
+pub mod process;
 /// On Linux the game runs under Proton, the same Windows program in a Linux
 /// process (process_linux.rs).
 #[cfg(all(feature = "process", target_os = "linux"))]
@@ -55,7 +60,7 @@ pub mod process;
 #[cfg(all(feature = "process", any(windows, target_os = "linux")))]
 mod worker;
 #[cfg(all(feature = "process", any(windows, target_os = "linux")))]
-pub use worker::{GameMemory, Hooks};
+pub use worker::{GameMemory, Hooks, OnDamage, OnPerf, OnStructures, OnWatching};
 
 pub use game_process::game_pid;
 pub use view::{EndedMatch, GameEnd, MemoryView, Objectives};
