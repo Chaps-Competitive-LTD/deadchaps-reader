@@ -1,5 +1,9 @@
 # DeadChaps reader
 
+## 1.0.28
+
+- A match you watched as a spectator is no longer listed as played. Since a recent game update the hideout seats you like a match does, and that reading could stand in for you when a watched match ended.
+
 ## 1.0.27
 
 - Reads the hits you deal and take, your frame rate and ping, the objectives as they stand and fall, and a match you spectate, for the app's new Lobby widgets and overlay pieces. Each is read only while the app shows something that uses it.

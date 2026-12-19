@@ -1880,12 +1880,32 @@ fn sought(players: &[MatchPlayer]) -> usize {
     players.iter().filter(|p| p.is_us || p.team != SPECTATORS).count()
 }
 
-/// Whether an end line's match is listed as ours: not when our player was
-/// last read as a spectator (the spectators' team, or no seat). Read with no
-/// player at all (the reader attached after the match) it is still listed,
-/// by its id.
-fn ours_to_list(us: Option<&MatchPlayer>) -> bool {
-    us.is_none_or(|p| p.slot > 0 && matches!(p.team, 2 | 3))
+/// Our player and the match they are playing, when this read is one: seated
+/// in a match (`seated_in_match`), named by the console or by the rules
+/// object, and not read past its end (a rules object past in progress). A
+/// watched match never seats us, and the hideout is never seated, so neither
+/// gives a read here. On 18 Dec 2026 a watched match was listed as played
+/// with our hero from the hideout, read half an hour before.
+fn playing_now(
+    seated: bool,
+    players: &[MatchPlayer],
+    named: Option<u64>,
+    rules_named: Option<u64>,
+    rules_state: Option<u32>,
+) -> Option<(u64, MatchPlayer)> {
+    if !seated || rules_state.is_some_and(|s| s != STATE_IN_PROGRESS) {
+        return None;
+    }
+    let id = named.or(rules_named.filter(|_| rules_state == Some(STATE_IN_PROGRESS)))?;
+    let us = players.iter().find(|p| p.is_us && p.slot > 0 && matches!(p.team, 2 | 3))?;
+    Some((id, us.clone()))
+}
+
+/// Our player as read playing `match_id`, when they were read playing it.
+/// None for a match watched, or one ours was never read in: an end line's
+/// match is then not listed, and the site lists it once Valve has it.
+fn played_for(played: Option<&(u64, MatchPlayer)>, match_id: u64) -> Option<&MatchPlayer> {
+    played.filter(|(id, _)| *id == match_id).map(|(_, us)| us)
 }
 
 /// The ended match as a row: the id from the end line, the numbers from our
@@ -2060,6 +2080,11 @@ fn run(
     // The local player as last read, kept after the lobby goes, so the match
     // that just ended can carry their numbers.
     let mut last_us: Option<MatchPlayer> = None;
+    // Our player as last read seated in a match being played, with that
+    // match's id: the only read that may stand in for us when a match ends
+    // (`played_for`). `last_us` can be the hideout, which since game build
+    // 25611908 seats us at team 2 slot 1 too.
+    let mut played_us: Option<(u64, MatchPlayer)> = None;
     // Where our hero pawn was found, for reading the build we play
     // (`players::hero_build`) without walking the game's entity list each time.
     let mut our_pawn: Option<players::PawnSeen> = None;
@@ -3088,6 +3113,15 @@ fn run(
         if seated && let Some(id) = named {
             match_roster = Some((id, match_players.clone()));
         }
+        if let Some(played) = playing_now(
+            seated,
+            &match_players,
+            named,
+            rules_named,
+            rules_now.map(|r| r.state),
+        ) {
+            played_us = Some(played);
+        }
         let waiting = awaiting_reply.map(|(id, at)| (id, at.elapsed()));
         // The next match is on while the rules read in progress, or while we
         // are seated and no rules object says otherwise; the end screen
@@ -3185,7 +3219,7 @@ fn run(
                         .then(|| {
                             ended_by_game(
                                 end,
-                                match_players.iter().find(|p| p.is_us).or(last_us.as_ref()),
+                                played_for(played_us.as_ref(), end.match_id),
                                 unix_now(),
                                 our_account,
                                 modes.filter(|_| modes_match == Some(end.match_id)),
@@ -3302,8 +3336,11 @@ fn run(
                     // Already listed from the game's own end, with our
                     // player as read then: by now they may be back in the
                     // hideout, which read as a match watched.
-                } else if ours_to_list(last_us.as_ref()) {
-                    just_ended = Some(ended_match(e, last_us.as_ref(), unix_now(), our_account, modes));
+                } else if let Some(us) = played_for(played_us.as_ref(), e.match_id) {
+                    just_ended = Some(ended_match(e, Some(us), unix_now(), our_account, modes));
+                } else if last_us.is_none() {
+                    // The reader attached after the match: listed by its id.
+                    just_ended = Some(ended_match(e, None, unix_now(), our_account, modes));
                 } else {
                     info!("Game memory: match {} was watched, not played: not listed", e.match_id);
                 }
@@ -4887,16 +4924,55 @@ mod tests {
         assert_eq!(row.won, None);
         assert_eq!(row.modes, Some((4, 1)), "the row carries the lobby's modes");
         let bare = ended_match(end, None, 1, None, None);
-        // a spectator's end line is not listed; a seat or no read at all is
-        let mut seat = us.clone();
-        seat.team = 2;
-        assert!(ours_to_list(Some(&seat)) && ours_to_list(None));
-        seat.team = 1;
-        seat.slot = 0;
-        seat.hero_id = 0;
-        assert!(!ours_to_list(Some(&seat)), "a spectator's match is not ours");
         assert_eq!((bare.match_id, bare.hero_id), (105_292_189, 0));
         assert_eq!(bare.modes, None);
+    }
+
+    #[test]
+    fn only_a_read_playing_the_match_stands_in_for_us_at_its_end() {
+        // A match: twelve seated, ours on team 2 slot 3, the rules in progress.
+        let mut lobby: Vec<MatchPlayer> = (1..=12_u8)
+            .map(|slot| seated(u32::from(slot), if slot <= 6 { 2 } else { 3 }, slot, false))
+            .collect();
+        lobby[2].is_us = true;
+        let read = playing_now(true, &lobby, None, Some(500), Some(STATE_IN_PROGRESS)).expect("playing");
+        assert_eq!((read.0, read.1.slot), (500, 3), "named by the rules object");
+        let console = playing_now(true, &lobby, Some(501), Some(500), Some(STATE_IN_PROGRESS)).expect("playing");
+        assert_eq!(console.0, 501, "the console's name comes first");
+        assert_eq!(playing_now(true, &lobby, Some(501), None, None).map(|r| r.0), Some(501));
+        // Not seated, not named, or read past the end: no read.
+        assert_eq!(playing_now(false, &lobby, Some(501), Some(500), Some(STATE_IN_PROGRESS)), None);
+        assert_eq!(playing_now(true, &lobby, None, None, Some(STATE_IN_PROGRESS)), None);
+        assert_eq!(playing_now(true, &lobby, None, Some(500), None), None, "the rules' old name, no rules now");
+        assert_eq!(playing_now(true, &lobby, Some(501), Some(500), Some(8)), None, "the end screen");
+        let mut watching = lobby.clone();
+        watching[2] = seated(3, SPECTATORS, 0, true);
+        assert_eq!(playing_now(true, &watching, Some(501), None, Some(STATE_IN_PROGRESS)), None);
+
+        let played = Some((500, lobby[2].clone()));
+        assert_eq!(played_for(played.as_ref(), 500).map(|us| us.slot), Some(3));
+        assert_eq!(played_for(played.as_ref(), 600), None, "another match");
+        assert_eq!(played_for(None, 500), None);
+    }
+
+    #[test]
+    fn a_watched_match_after_the_hideout_is_not_listed() {
+        // Logged 18 Dec 2026: the hideout seats us at team 2 slot 1 with our
+        // hero (build 25611908), then a watched match reads to its end with
+        // us in no seat. The hideout read is not a read playing the match.
+        let hideout = vec![seated(892_150_590, 2, 1, true)];
+        let hideout_seated = seated_in_match(&hideout, false, false);
+        assert!(!hideout_seated, "the hideout is not a match seat");
+        assert_eq!(playing_now(hideout_seated, &hideout, None, None, None), None);
+        let end = GameEnd { match_id: 156_476_752, winner: 3 };
+        assert_eq!(ended_by_game(end, played_for(None, end.match_id), 1, None, None), None);
+        // A read playing an earlier match does not stand in for this one.
+        let earlier = Some((156_302_718, seated(892_150_590, 2, 4, true)));
+        assert_eq!(ended_by_game(end, played_for(earlier.as_ref(), end.match_id), 1, None, None), None);
+        // A read playing this match does.
+        let this = Some((156_476_752, seated(892_150_590, 2, 4, true)));
+        let row = ended_by_game(end, played_for(this.as_ref(), end.match_id), 1, None, None).expect("played");
+        assert_eq!((row.match_id, row.won), (156_476_752, Some(false)));
     }
 
     #[test]
