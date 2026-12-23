@@ -1,5 +1,10 @@
 # DeadChaps reader
 
+## 1.0.29
+
+- Fixed the overlay timers after the Christmas update. The match clock, Mid Boss, rejuvenator and Unstable Rift timers had stopped showing because the update moved where the game keeps them, and so had anything else that follows the match clock.
+- The heroes banned in your draft and the winner at the end of a match are read again too.
+
 ## 1.0.28
 
 - A match you watched as a spectator is no longer listed as played. Since a recent game update the hideout seats you like a match does, and that reading could stand in for you when a watched match ended.
