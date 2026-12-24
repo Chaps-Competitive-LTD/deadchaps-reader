@@ -3104,6 +3104,16 @@ fn run(
         let match_named = named.is_some();
         let seated = seated_in_match(&match_players, match_named, running_or_playing);
         if seated {
+            if seated_since.is_none() {
+                // A new seating is a new match: a pass that missed the rules
+                // object in the last one says nothing about this one. On 24
+                // Dec 2026 a start that fell through set `ram_missed`, the
+                // party stayed in the lobby, and the real match's first pass
+                // read everything: 40 s against the usual 7 to 9, and the
+                // timers came a minute after seating.
+                ram_missed = false;
+                rules_tries = 0;
+            }
             seated_since.get_or_insert_with(Instant::now);
         } else {
             seated_since = None;

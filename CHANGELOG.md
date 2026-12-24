@@ -1,5 +1,10 @@
 # DeadChaps reader
 
+## 1.0.30
+
+- Your ping shows again in the Frame rate & ping widget and overlay piece. The reader was finding hundreds of records that look like the connection's and trusting none of them; it now tells them apart and follows the one that is live.
+- The overlay timers come sooner when a match starts straight after one that fell through: the reader no longer carries the slower way of looking from the last attempt into the new match.
+
 ## 1.0.29
 
 - Fixed the overlay timers after the Christmas update. The match clock, Mid Boss, rejuvenator and Unstable Rift timers had stopped showing because the update moved where the game keeps them, and so had anything else that follows the match clock.

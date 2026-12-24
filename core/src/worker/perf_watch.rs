@@ -28,8 +28,10 @@ const RING_MISSES: u32 = 5;
 const SCAN_GAP_FIRST: Duration = Duration::from_secs(30);
 const SCAN_GAP_MOST: Duration = Duration::from_secs(600);
 /// More than this many status-shaped records means the shape is not telling
-/// them apart: none is trusted.
-const MOST_STATUSES: usize = 4;
+/// them apart: none is watched. Fewer are read each second until the one
+/// that changes shows itself ([`perf::StatusWatch`]); on 24 Dec 2026 a look
+/// in one match found 342 before the quality floor, and in the next 1 after it.
+const MOST_STATUSES: usize = 64;
 
 /// Bytes of the match's memory looked through each second while finding the
 /// connection status: the whole of a 10 GB match in about 40 s at the
@@ -114,7 +116,8 @@ struct Watch {
     ring_looked: Option<Instant>,
     ring_misses: u32,
     last: Option<(u32, f64)>,
-    statuses: Vec<usize>,
+    statuses: perf::StatusWatch,
+    told_live: bool,
     scan: Option<Scan>,
     next_scan: Option<Instant>,
     scan_gap: Duration,
@@ -130,7 +133,8 @@ impl Watch {
             ring_looked: None,
             ring_misses: 0,
             last: None,
-            statuses: Vec::new(),
+            statuses: perf::StatusWatch::default(),
+            told_live: false,
             scan: None,
             next_scan: None,
             scan_gap: SCAN_GAP_FIRST,
@@ -174,7 +178,8 @@ impl Watch {
         if match_running != self.match_running {
             // a new match has a new connection; outside one there is none
             self.match_running = match_running;
-            self.statuses.clear();
+            self.statuses = perf::StatusWatch::default();
+            self.told_live = false;
             self.scan = None;
             self.next_scan = None;
             self.scan_gap = SCAN_GAP_FIRST;
@@ -183,11 +188,32 @@ impl Watch {
             return None;
         }
         let process = &self.process;
-        let mut record = [0_u8; STATUS_BYTES];
-        self.statuses.retain(|&at| process.read(at, &mut record) == STATUS_BYTES && perf::status_ping(&record, 0).is_some());
-        if let Some(&at) = self.statuses.first() {
-            process.read(at, &mut record);
-            return perf::status_ping(&record, 0);
+        if !self.statuses.is_empty() {
+            let ping = self.statuses.step(|at| {
+                let mut record = [0_u8; STATUS_BYTES];
+                (process.read(at, &mut record) == STATUS_BYTES).then_some(record)
+            });
+            if ping.is_some() {
+                if !self.told_live {
+                    self.told_live = true;
+                    info!("Ping: the live connection status is at {:#x}", self.statuses.live_at().unwrap_or(0));
+                }
+                return ping;
+            }
+            if !self.statuses.is_empty() {
+                return None;
+            }
+            if self.told_live {
+                // the live record went (a reconnect): look again straight away
+                info!("Ping: the connection status stopped reading as one; looking for it again");
+                self.told_live = false;
+                self.scan_gap = SCAN_GAP_FIRST;
+            } else {
+                info!("Ping: none of the records changed, looking again in {} s", self.scan_gap.as_secs());
+                self.next_scan = Some(Instant::now() + self.scan_gap);
+                self.scan_gap = (self.scan_gap * 2).min(SCAN_GAP_MOST);
+            }
+            return None;
         }
         if self.next_scan.is_some_and(|at| Instant::now() < at) {
             return None;
@@ -199,8 +225,8 @@ impl Watch {
         let found = std::mem::take(&mut scan.found);
         self.scan = None;
         if !found.is_empty() && found.len() <= MOST_STATUSES {
-            info!("Ping: the connection status found ({} in the match's memory)", found.len());
-            self.statuses = found;
+            info!("Ping: {} records with the connection status's shape, watching for the one that changes", found.len());
+            self.statuses = perf::StatusWatch::new(&found);
             self.scan_gap = SCAN_GAP_FIRST;
         } else {
             info!(

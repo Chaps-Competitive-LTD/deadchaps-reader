@@ -1,6 +1,6 @@
 [package]
 name = "deadchaps-reader-core"
-version = "1.0.29"
+version = "1.0.30"
 description = "Reads Deadlock's match state from the running game, read-only, for the DeadChaps Companion"
 license-file = "../LICENSE.md"
 edition = "2024"
@@ -27,6 +27,10 @@ required-features = ["process"]
 
 [[example]]
 name = "spectate_time"
+required-features = ["process"]
+
+[[example]]
+name = "ping_live"
 required-features = ["process"]
 
 [dependencies]

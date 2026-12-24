@@ -16,10 +16,17 @@
 //! Ping: Steam networking keeps the connection's status
 //! (`SteamNetConnectionRealTimeStatus_t`) in the game's heap: the state
 //! (3, connected), the ping in ms, the local and remote quality (0 to 1, or
-//! -1 when unknown), then packets and bytes a second out and in. That record
-//! has a shape nothing else in 10 GB of a match's memory has. It moves each
-//! match, so the reader looks for it once a match, a slice each second. The
-//! hideout runs on the player's own PC and has no such record.
+//! -1 when unknown), then packets and bytes a second out and in. It moves
+//! each match, so the reader looks for it once a match, a slice each second.
+//! The hideout runs on the player's own PC and has no such record.
+//!
+//! The heap also holds other records that pass the rest of that shape: in a
+//! match on 24 Dec 2026 a look found 342 and in the hideout after it 120, all
+//! unchanging, with pings of 1 to 3 ms and small whole numbers where the
+//! qualities go, which read as floats of about 1e-45 (the largest 1.9e-42).
+//! The live record had both qualities at 1.0 and changed every second. So a
+//! quality must be at least [`LEAST_QUALITY`], and of what is left the watcher
+//! trusts the record that changes.
 
 use serde::{Deserialize, Serialize};
 
@@ -111,12 +118,18 @@ pub fn fps(before: (u32, f64), now: (u32, f64)) -> Option<f32> {
     (secs > 0.0 && secs < 30.0 && frames > 0).then(|| (f64::from(frames) / secs) as f32)
 }
 
+/// The least connection quality taken as one. A link delivering under 1% of
+/// its packets is not playable; the lookalikes' "qualities" are whole numbers
+/// read as floats, under 1e-41.
+pub const LEAST_QUALITY: f32 = 0.01;
+
+/// A connection's quality: -1 while unknown, else from [`LEAST_QUALITY`] to 1.
 fn quality_ok(q: f32) -> bool {
-    q == -1.0 || (0.0..=1.0).contains(&q)
+    q == -1.0 || (LEAST_QUALITY..=1.0).contains(&q)
 }
 
 /// The ping, when `buf` at `at` has the connection status's shape: state 3
-/// or 4, a ping of 1 to 1000 ms, both qualities 0 to 1 (or -1), and
+/// or 4, a ping of 1 to 1000 ms, both qualities 0.01 to 1 (or -1), and
 /// packets (5 to 1000 a second) and bytes (under 10 MB a second) both ways.
 pub fn status_ping(buf: &[u8], at: usize) -> Option<u32> {
     let state = i32_at(buf, at)?;
@@ -145,6 +158,64 @@ pub fn find_status(buf: &[u8], base: usize) -> Vec<usize> {
         // the cheap test first: the state
         .filter(|&at| matches!(buf[at], 3 | 4) && buf[at + 1..at + 4] == [0, 0, 0] && status_ping(buf, at).is_some())
         .collect()
+}
+
+/// Reads in a row that a record must change in before it is given up as a
+/// stale copy. The live status changes every second.
+pub const STILL_READS: u32 = 5;
+
+/// Records with the connection status's shape, read once a second until one
+/// shows it is the live one by changing.
+#[derive(Debug, Default)]
+pub struct StatusWatch {
+    seen: Vec<Seen>,
+}
+
+#[derive(Debug)]
+struct Seen {
+    at: usize,
+    last: Option<[u8; STATUS_BYTES]>,
+    live: bool,
+    still: u32,
+}
+
+impl StatusWatch {
+    pub fn new(found: &[usize]) -> Self {
+        Self { seen: found.iter().map(|&at| Seen { at, last: None, live: false, still: 0 }).collect() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+
+    /// Where the live record is, once one has changed.
+    pub fn live_at(&self) -> Option<usize> {
+        self.seen.iter().find(|s| s.live).map(|s| s.at)
+    }
+
+    /// One read of each record (`read` gives its bytes, none when the read
+    /// fails). A record that loses the shape, or does not change in
+    /// [`STILL_READS`] reads, is dropped. Returns the first live record's ping.
+    pub fn step(&mut self, mut read: impl FnMut(usize) -> Option<[u8; STATUS_BYTES]>) -> Option<u32> {
+        let mut ping = None;
+        self.seen.retain_mut(|s| {
+            let Some(now) = read(s.at) else { return false };
+            let Some(p) = status_ping(&now, 0) else { return false };
+            if let Some(last) = s.last.replace(now) {
+                if last == now {
+                    s.still += 1;
+                } else {
+                    s.live = true;
+                    s.still = 0;
+                }
+            }
+            if s.live && ping.is_none() {
+                ping = Some(p);
+            }
+            s.live || s.still < STILL_READS
+        });
+        ping
+    }
 }
 
 #[cfg(test)]
@@ -243,8 +314,91 @@ mod tests {
         assert_eq!(status_ping(&status(2, 13, 1.0, 32.0), 0), None, "still connecting");
         assert_eq!(status_ping(&status(3, 0, 1.0, 32.0), 0), None);
         assert_eq!(status_ping(&status(3, 13, 1.5, 32.0), 0), None);
+        assert_eq!(status_ping(&status(3, 13, 0.62, 32.0), 0), Some(13), "a poor link still reads");
         assert_eq!(status_ping(&status(3, 13, 1.0, 0.0), 0), None);
         assert_eq!(status_ping(&status(3, 13, 1.0, 32.0)[..31], 0), None, "cut short");
+    }
+
+    /// A lookalike as read on 24 Dec 2026 (`0x532f17a12c0`): state 3, a ping
+    /// of 1, whole numbers where the qualities go, packets and bytes a few a
+    /// second.
+    fn stale(local: f32, remote: f32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend(3_i32.to_le_bytes());
+        b.extend(1_i32.to_le_bytes());
+        for v in [local, remote, 7.0, 24.0, 18.0, 26.0] {
+            b.extend(v.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn lookalikes_with_whole_numbers_for_qualities_are_not_the_status() {
+        // 1, 2 and 1331 read as floats: 1.4e-45, 2.8e-45, 1.9e-42
+        let (one, two, most) = (f32::from_bits(1), f32::from_bits(2), f32::from_bits(1331));
+        assert_eq!(status_ping(&stale(one, two), 0), None);
+        assert_eq!(status_ping(&stale(most, most), 0), None);
+        assert_eq!(status_ping(&stale(two, 0.7), 0), None, "one real-looking quality is not enough");
+        assert_eq!(status_ping(&stale(0.0, 0.0), 0), None);
+        assert_eq!(status_ping(&stale(1.0, two), 0), None);
+        // the live record beside them, as read the same minute
+        let mut live = Vec::new();
+        live.extend(3_i32.to_le_bytes());
+        live.extend(14_i32.to_le_bytes());
+        for v in [1.0_f32, 1.0, 64.0, 13_424.0, 102.0, 88_142.0] {
+            live.extend(v.to_le_bytes());
+        }
+        assert_eq!(status_ping(&live, 0), Some(14));
+        let mut heap = vec![0_u8; 4096];
+        for i in 0..40 {
+            heap[i * 0x40..i * 0x40 + STATUS_BYTES].copy_from_slice(&stale(f32::from_bits(i as u32 % 4 + 1), one));
+        }
+        heap[0xA00..0xA20].copy_from_slice(&live);
+        assert_eq!(find_status(&heap, 0x5_0000), vec![0xA00]);
+    }
+
+    fn record(ping: i32, out_bytes: f32) -> [u8; STATUS_BYTES] {
+        let mut b = [0_u8; STATUS_BYTES];
+        b[..4].copy_from_slice(&3_i32.to_le_bytes());
+        b[4..8].copy_from_slice(&ping.to_le_bytes());
+        for (i, v) in [1.0_f32, 1.0, 64.0, out_bytes, 102.0, 88_142.0].into_iter().enumerate() {
+            b[8 + i * 4..12 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn the_watch_trusts_the_record_that_changes() {
+        // three still copies of the shape and the live record at 0x30, whose
+        // bytes a second move every read
+        let mut w = StatusWatch::new(&[0x10, 0x20, 0x30, 0x40]);
+        let first = |at: usize| Some(if at == 0x30 { record(14, 13_000.0) } else { record(37, 9_000.0) });
+        assert_eq!(w.step(first), None, "one read cannot tell a live record from a still one");
+        let next = |at: usize| Some(if at == 0x30 { record(15, 13_001.0) } else { record(37, 9_000.0) });
+        assert_eq!(w.step(next), Some(15));
+        assert_eq!(w.live_at(), Some(0x30));
+        // the still copies go after STILL_READS reads; the live one stays even
+        // in a second when nothing moved
+        for _ in 0..STILL_READS {
+            w.step(|at| Some(if at == 0x30 { record(15, 13_001.0) } else { record(37, 9_000.0) }));
+        }
+        assert_eq!(w.seen.len(), 1);
+        assert_eq!(w.step(|_| Some(record(16, 13_050.0))), Some(16));
+        // the record losing the shape (the match over) or failing to read: gone
+        assert_eq!(w.step(|_| Some([0_u8; STATUS_BYTES])), None);
+        assert!(w.is_empty());
+        let mut w = StatusWatch::new(&[0x30]);
+        assert_eq!(w.step(|_| None), None);
+        assert!(w.is_empty());
+    }
+
+    #[test]
+    fn a_watch_of_only_still_records_empties() {
+        let mut w = StatusWatch::new(&[0x10, 0x20]);
+        for _ in 0..=STILL_READS {
+            assert_eq!(w.step(|_| Some(record(2, 12.0))), None);
+        }
+        assert!(w.is_empty());
     }
 
     #[test]
