@@ -259,7 +259,9 @@ pub fn dem_url(match_id: u64, cluster: u32, replay_salt: u32) -> String {
 /// mode, game mode, ...), found by the lobby and match ids from the game's
 /// console output. The
 /// modes are the two 32-bit words after the match id when they read as the
-/// game's enums (match mode 1 to 8, game mode 1 to 6).
+/// game's enums (match mode 1 to 8, game mode 1 to 6). The lobby id alone is
+/// in other objects too, and a few of those must not use up the search before
+/// the lobby itself is read: only a place that names the match counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LobbyHit {
     pub at: usize,
@@ -278,35 +280,22 @@ pub fn find_lobby(buf: &[u8], base: usize, lobby_id: u64, match_id: u64) -> Vec<
     crate::scan::finder(&needle)
         .find_iter(buf)
         .filter(|at| (base + at).is_multiple_of(8))
-        .take(3)
-        .map(|at| {
-            let mut match_mode = None;
-            let mut game_mode = None;
-            for off in [8_usize, 16, 24] {
-                let here = at + off;
-                if buf
-                    .get(here..here + 8)
-                    .is_some_and(|b| b == match_id.to_le_bytes())
-                {
-                    let mm = word(here + 8);
-                    let gm = word(here + 12);
-                    if mm.is_some_and(|m| (1..=8).contains(&m))
-                        && gm.is_some_and(|g| (1..=6).contains(&g))
-                    {
-                        match_mode = mm;
-                        game_mode = gm;
-                    }
-                    break;
-                }
-            }
-            let words = (0..16).filter_map(|i| word(at + i * 4)).collect();
-            LobbyHit {
+        .filter_map(|at| {
+            let here = [8_usize, 16, 24]
+                .into_iter()
+                .map(|off| at + off)
+                .find(|here| buf.get(*here..here + 8).is_some_and(|b| b == match_id.to_le_bytes()))?;
+            let modes = word(here + 8)
+                .zip(word(here + 12))
+                .filter(|(mm, gm)| (1..=8).contains(mm) && (1..=6).contains(gm));
+            Some(LobbyHit {
                 at: base + at,
-                match_mode,
-                game_mode,
-                words,
-            }
+                match_mode: modes.map(|m| m.0),
+                game_mode: modes.map(|m| m.1),
+                words: (0..16).filter_map(|i| word(at + i * 4)).collect(),
+            })
         })
+        .take(3)
         .collect()
 }
 
@@ -651,6 +640,20 @@ mod tests {
             (hits[0].at, hits[0].match_mode, hits[0].game_mode),
             (0x1008, Some(4), Some(1))
         );
+        // The lobby id in three other objects first, as read from the live game
+        // for match 163218597, whose modes were never found: only the lobby
+        // itself counts.
+        let mut crowded = Vec::new();
+        for next in [[196_608_u32, 0], [196_608, 0], [3, u32::MAX]] {
+            crowded.extend_from_slice(&102_073_075_579_351_738_u64.to_le_bytes());
+            crowded.extend(next.iter().flat_map(|w| w.to_le_bytes()));
+            crowded.extend_from_slice(&[0; 48]);
+        }
+        let at = crowded.len() + 8;
+        crowded.extend_from_slice(&lobby);
+        let hits = find_lobby(&crowded, 0x1000, 102_073_075_579_351_738, 105_540_758);
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].at, hits[0].match_mode, hits[0].game_mode), (0x1000 + at, Some(4), Some(1)));
         // The ids alone, no modes that read as the enums: found, modes unknown.
         let mut bare = lobby.clone();
         bare[24..28].copy_from_slice(&999_u32.to_le_bytes());

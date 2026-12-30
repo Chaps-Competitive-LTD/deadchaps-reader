@@ -1,5 +1,9 @@
 # DeadChaps reader
 
+## 1.0.32
+
+- The reader finds your match's mode every time it is there to find. Leftovers from earlier matches could use up the search first, and then the mode stayed unknown for the whole match.
+
 ## 1.0.31
 
 - The reader no longer thinks Deadlock has closed when Windows is too short of memory to list running programs. It keeps reading the game instead of letting go of it and starting over.
