@@ -18,9 +18,41 @@ pub fn is(process: &Proc, exe: &str) -> bool {
     process.name.eq_ignore_ascii_case(exe) || process.program.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(exe))
 }
 
-/// Whether any of `exes` is running: one look at the list.
+/// Whether any of `exes` is running: one look at the list. When the system
+/// gives no list (out of memory), the last answer for the same `exes`
+/// stands, so a refused look never reads as the game closing.
 pub fn any_running(exes: &[&str]) -> bool {
-    procs::list().iter().any(|p| exes.iter().any(|exe| is(p, exe)))
+    static LAST: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+    let key = exes.join("|").to_ascii_lowercase();
+    let listed = procs::try_list().map(|list| list.iter().any(|p| exes.iter().any(|exe| is(p, exe))));
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = last.iter().find(|(k, _)| *k == key).map(|(_, running)| *running);
+    let answer = held(listed, known);
+    if listed.is_none() {
+        refused();
+    } else if let Some(slot) = last.iter_mut().find(|(k, _)| *k == key) {
+        slot.1 = answer;
+    } else {
+        last.push((key, answer));
+    }
+    answer
+}
+
+/// The answer from a look that gave `listed` (None when no list came) after
+/// the last answer `known`: a missing list keeps the last answer, and false
+/// when there was none.
+fn held(listed: Option<bool>, known: Option<bool>) -> bool {
+    listed.or(known).unwrap_or(false)
+}
+
+/// Logs a refused process list, at most once a minute.
+fn refused() {
+    static LOGGED: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut at = LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
+    if at.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+        *at = Some(Instant::now());
+        tracing::warn!("Processes: the system gave no process list (low on memory?), keeping the last answer");
+    }
 }
 
 /// Processes that look like the game but did not match, as "name (program)"
@@ -54,7 +86,12 @@ pub fn game_pid(exe: &str) -> Option<u32> {
     {
         return *pid;
     }
-    let list = procs::list();
+    // No list: the last answer stands and is not refreshed, so the next call
+    // looks again.
+    let Some(list) = procs::try_list() else {
+        refused();
+        return seen.as_ref().filter(|(_, name, _)| name.eq_ignore_ascii_case(exe)).and_then(|(_, _, pid)| *pid);
+    };
     let pid = list.iter().find(|p| is(p, exe)).map(|p| p.pid);
     // Linux: log, once a run, anything that looks like the game but did not
     // match, so the log shows what the game is called on that PC.
@@ -93,6 +130,21 @@ mod tests {
     fn lookalikes_name_what_might_be_the_game() {
         let list = [proc("MainThrd", Some("Deadlock.exe")), proc("steam", Some("steam")), proc("project8.exe", None)];
         assert_eq!(lookalikes(&list), vec!["MainThrd (Deadlock.exe)".to_owned(), "project8.exe ()".to_owned()]);
+    }
+
+    #[test]
+    fn a_look_with_no_list_keeps_the_last_answer() {
+        assert!(held(None, Some(true)), "running before, and no list: still running");
+        assert!(!held(None, Some(false)));
+        assert!(!held(None, None), "never seen: not running");
+        assert!(!held(Some(false), Some(true)), "a list that lacks it: it stopped");
+        assert!(held(Some(true), Some(false)));
+    }
+
+    #[test]
+    fn the_system_lists_at_least_this_process() {
+        let list = procs::try_list().expect("a process list");
+        assert!(list.iter().any(|p| p.pid == std::process::id()), "this test's own process is listed");
     }
 
     #[test]

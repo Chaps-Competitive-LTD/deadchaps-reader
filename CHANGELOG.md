@@ -1,5 +1,9 @@
 # DeadChaps reader
 
+## 1.0.31
+
+- The reader no longer thinks Deadlock has closed when Windows is too short of memory to list running programs. It keeps reading the game instead of letting go of it and starting over.
+
 ## 1.0.30
 
 - Your ping shows again in the Frame rate & ping widget and overlay piece. The reader was finding hundreds of records that look like the connection's and trusting none of them; it now tells them apart and follows the one that is live.

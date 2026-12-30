@@ -28,10 +28,27 @@ pub struct Proc {
     pub program: Option<String>,
 }
 
-/// Every running program.
-#[cfg(windows)]
+/// Every running program, or an empty list when the system would not give
+/// one. Use [`try_list`] where an empty list would be taken to mean that a
+/// program stopped.
 pub fn list() -> Vec<Proc> {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    try_list().unwrap_or_default()
+}
+
+/// Every running program, or None when the system would not list them. A
+/// list always holds at least this process, so an empty one counts as not
+/// given. Windows refuses the snapshot when it is out of memory to make one:
+/// at 04:42 on 30 Dec 2026 a PC that had run out of virtual memory gave no
+/// list for a few seconds, and "no list" read as "the game exited" opened
+/// the Companion's window in the middle of a match.
+pub fn try_list() -> Option<Vec<Proc>> {
+    listed().filter(|list| !list.is_empty())
+}
+
+/// None when the snapshot was refused or its walk stopped before the end.
+#[cfg(windows)]
+fn listed() -> Option<Vec<Proc>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     };
@@ -39,7 +56,7 @@ pub fn list() -> Vec<Proc> {
     // SAFETY: a snapshot of the process list; the handle is closed below.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == INVALID_HANDLE_VALUE {
-        return out;
+        return None;
     }
     // SAFETY: a zeroed entry with its size set is what Process32FirstW takes.
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
@@ -57,20 +74,21 @@ pub fn list() -> Vec<Proc> {
         // SAFETY: as above.
         more = unsafe { Process32NextW(snap, &raw mut entry) } != 0;
     }
+    // The walk ends with ERROR_NO_MORE_FILES; any other error stopped it
+    // part way, and part of the list could leave the game out.
+    // SAFETY: reads this thread's last error, set by the call that ended the walk.
+    let whole = unsafe { GetLastError() } == ERROR_NO_MORE_FILES;
     // SAFETY: closing the snapshot we opened.
     unsafe { CloseHandle(snap) };
-    out
+    whole.then_some(out)
 }
 
-/// Every running program. The top level of `/proc` lists processes only, a
-/// process's threads sitting under its own `task/`, so no thread is ever
-/// taken for a process.
+/// The top level of `/proc` lists processes only, a process's threads
+/// sitting under its own `task/`, so no thread is ever taken for a process.
 #[cfg(target_os = "linux")]
-pub fn list() -> Vec<Proc> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
+fn listed() -> Option<Vec<Proc>> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    let list: Vec<Proc> = entries
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
         .filter_map(|pid| {
@@ -79,12 +97,13 @@ pub fn list() -> Vec<Proc> {
             let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
             Some(Proc { pid, parent, name, program: first_program(&cmdline) })
         })
-        .collect()
+        .collect();
+    Some(list)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn list() -> Vec<Proc> {
-    Vec::new()
+fn listed() -> Option<Vec<Proc>> {
+    None
 }
 
 /// The name and parent from `/proc/<pid>/stat`: "pid (name) state ppid ...",
