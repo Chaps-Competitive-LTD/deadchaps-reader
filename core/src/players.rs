@@ -103,6 +103,13 @@ const LEVEL: usize = 0x08;
 const HERO_ID: usize = 0x1C;
 const NET_WORTH: usize = 0x2C;
 const KILLS: usize = 0x58;
+// Client 6965, read from client.dll on disk (31 Dec 2026): m_iHealthMax 0x10 and
+// m_iHealth 0x54, both before the ultimate's fields. In two replays (24 players,
+// 50,000 seconds) this m_iHealth was above zero exactly when the hero's own was
+// in 99.9% of them, and within 5% of it in 99%. m_bAlive (0x74) is not used: it
+// says dead for up to two minutes of a match while the hero is up.
+const HEALTH_MAX: usize = 0x10;
+const HEALTH: usize = 0x54;
 const ASSISTS: usize = 0x60;
 const DEATHS: usize = 0x64;
 const RANK_BADGE: usize = 0x340;
@@ -142,6 +149,7 @@ const MAX_GAME_TIME: f32 = 86_400.0;
 /// The longest ultimate cooldown in the game is far below this.
 const MAX_ULT_COOLDOWN: f32 = 600.0;
 const MAX_HERO_DAMAGE: u32 = 5_000_000;
+const MAX_HEALTH: u32 = 50_000;
 
 /// How much of an object is read: past the lobby slot, the last field used.
 pub const OBJECT_BYTES: usize = 0xD00;
@@ -203,6 +211,11 @@ pub struct MatchPlayer {
     /// HUD shows the spectator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statue_buffs: Option<Vec<StatueBuff>>,
+    /// Health and most health, when they read as such. Never leaves the
+    /// reader for anyone: `vitals` makes our own lowest health and how many
+    /// of each team are up of it.
+    #[serde(skip)]
+    pub health: Option<(u32, u32)>,
     /// The build our hero is playing (`hero_build`), read for our player
     /// only. None for everyone else and when no build is picked; left out of
     /// the view then, and None from readers that never read it.
@@ -338,6 +351,14 @@ fn ult_at(buf: &[u8], data: usize) -> Option<Ult> {
     })
 }
 
+/// Health and most health at a player data block, when both could be a
+/// hero's: the most above zero, and health no more than twice it (a buff
+/// running out can leave health over the most for a moment).
+fn health_at(buf: &[u8], data: usize) -> Option<(u32, u32)> {
+    let (health, most) = (u32_at(buf, data + HEALTH)?, u32_at(buf, data + HEALTH_MAX)?);
+    ((1..=MAX_HEALTH).contains(&most) && health <= most * 2).then_some((health, most))
+}
+
 fn u32_at(buf: &[u8], off: usize) -> Option<u32> {
     buf.get(off..off + 4)
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -454,6 +475,7 @@ pub fn player_at(
         hero_damage: u32_at(buf, data + HERO_DAMAGE).filter(|d| *d <= MAX_HERO_DAMAGE),
         own: (account_id == our_account).then(|| own_at(buf, data)),
         statue_buffs: None,
+        health: health_at(buf, data),
         hero_build: None,
     };
     let plausible = (MIN_TEAM..=MAX_TEAM).contains(&player.team)

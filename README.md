@@ -10,6 +10,7 @@ The reader opens the running Deadlock process with read access only and looks th
 
 - **Your match history**, as the game holds it: match id, hero, result, K/D/A, souls and so on, so a match shows in the Companion the moment it ends.
 - **The players in your match**: Steam id, name, team, hero, level, souls, K/D/A and rank badge, for live team scouting.
+- **Health**: yours, so auto clips can tell a close kill from an easy one. Of everyone else's it keeps only how many players on each team are alive, which the game's own top bar shows.
 - **The match's rules object**: the clock, the game state, the winner and the draft's bans, for the objective timers.
 - **The game's console lines** that say a match started or ended.
 - **Steam rich presence** the game holds: whether you are queueing, and what your Steam friends are doing in Deadlock.

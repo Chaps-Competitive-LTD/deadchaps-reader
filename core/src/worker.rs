@@ -2080,6 +2080,8 @@ fn run(
     // The local player as last read, kept after the lobby goes, so the match
     // that just ended can carry their numbers.
     let mut last_us: Option<MatchPlayer> = None;
+    // Our lowest health lately, for the auto clips' score.
+    let mut low_health = super::vitals::LowHealth::default();
     // Our player as last read seated in a match being played, with that
     // match's id: the only read that may stand in for us when a match ends
     // (`played_for`). `last_us` can be the hideout, which since game build
@@ -3402,11 +3404,13 @@ fn run(
         }
         let steam_id = steam_account();
         let quick = quick_looks_wanted(match_on, seated, us_read, player_spots.len());
-        let us_live = match_players
-            .iter()
-            .find(|p| p.is_us)
-            .filter(|_| running_or_playing)
-            .map(|us| UsLive::of(us, if quick { QUICK_EVERY } else { PLAYERS_EVERY }));
+        let us = match_players.iter().find(|p| p.is_us);
+        let lowest = low_health.look(us, Instant::now());
+        let us_live = us.filter(|_| running_or_playing).map(|us| UsLive {
+            low_health: lowest,
+            up: super::vitals::up(&match_players),
+            ..UsLive::of(us, if quick { QUICK_EVERY } else { PLAYERS_EVERY })
+        });
         publish(&|v| {
             v.us_live = us_live;
             v.objectives = objectives;
@@ -3502,9 +3506,16 @@ fn run(
                 break;
             }
             let fresh = reread_players(|a, b| process.read(a, b), &player_spots, our_account);
+            // Kept from every look, sent with the next view: a quiet second
+            // still sends nothing.
+            let lowest = low_health.look(fresh.iter().map(|(_, p)| p).find(|p| p.is_us), Instant::now());
             let published = lock(&shared.view).match_players.clone();
             if let Some(players) = quick_counters(&published, &fresh) {
-                let live = players.iter().find(|p| p.is_us).map(|us| UsLive::of(us, QUICK_EVERY));
+                let live = players.iter().find(|p| p.is_us).map(|us| UsLive {
+                    low_health: lowest,
+                    up: super::vitals::up(&players),
+                    ..UsLive::of(us, QUICK_EVERY)
+                });
                 publish(&|v| {
                     v.match_players.clone_from(&players);
                     v.us_live = live;
@@ -3553,6 +3564,7 @@ fn quick_counters(published: &[MatchPlayer], fresh: &[(usize, MatchPlayer)]) -> 
         p.deaths = f.deaths;
         p.assists = f.assists;
         p.net_worth = f.net_worth;
+        p.health = f.health;
         if p.is_us {
             p.ult = f.ult.or(p.ult);
             p.hero_damage = f.hero_damage.or(p.hero_damage);
@@ -4057,6 +4069,7 @@ mod tests {
             hero_damage: None,
             own: None,
             statue_buffs: None,
+            health: None,
             hero_build: None,
         }
     }
@@ -4909,6 +4922,7 @@ mod tests {
             hero_damage: None,
             own: None,
             statue_buffs: None,
+            health: None,
             hero_build: None,
         };
         let end = MatchEnd {

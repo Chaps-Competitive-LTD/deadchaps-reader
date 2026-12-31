@@ -193,6 +193,12 @@ pub struct UsLive {
     /// a kill reaches the app at most this long (and a tick) after it
     /// happens.
     pub every_ms: u32,
+    /// Our lowest health in the last few seconds (`vitals::LOW_FOR`), in
+    /// percent of our most. None while dead, and from readers before 1.0.33.
+    pub low_health: Option<u8>,
+    /// How many of our team (us included) and of theirs are up, as the
+    /// game's own top bar shows. None unless every seat's health was read.
+    pub up: Option<(u8, u8)>,
 }
 
 impl UsLive {
@@ -202,6 +208,8 @@ impl UsLive {
             hero_damage: us.hero_damage,
             game_time: us.game_time,
             every_ms: u32::try_from(every.as_millis()).unwrap_or(u32::MAX),
+            low_health: None,
+            up: None,
         }
     }
 }

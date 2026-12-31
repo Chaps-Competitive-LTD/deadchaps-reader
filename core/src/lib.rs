@@ -45,6 +45,7 @@ pub(crate) mod scan;
 #[cfg(feature = "process")]
 mod store;
 pub mod view;
+pub mod vitals;
 pub mod watching;
 pub mod entities;
 

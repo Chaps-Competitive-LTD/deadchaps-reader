@@ -176,20 +176,22 @@ mod tests {
             hero_damage: Some(12_345),
             own: None,
             statue_buffs: None,
+            health: Some((180, 1_000)),
             hero_build: None,
         };
         let view = MemoryView {
-            us_live: Some(UsLive::of(&us, std::time::Duration::from_secs(1))),
+            us_live: Some(UsLive { low_health: Some(18), up: Some((4, 5)), ..UsLive::of(&us, std::time::Duration::from_secs(1)) }),
             match_players: vec![us],
             ..MemoryView::default()
         };
         let line = serde_json::to_string(&FromReader::View(Box::new(view))).unwrap();
         let FromReader::View(back) = serde_json::from_str(&line).unwrap() else { panic!("a view") };
         // The player list still leaves them out (the site and the page get it).
-        assert_eq!((back.match_players[0].ult, back.match_players[0].hero_damage), (None, None));
+        assert_eq!((back.match_players[0].ult, back.match_players[0].hero_damage, back.match_players[0].health), (None, None, None));
+        assert!(!line.contains("\"health\""), "no player's health is sent");
         assert_eq!(
             back.us_live,
-            Some(UsLive { ult: Some((500_000, 590_000)), hero_damage: Some(12_345), game_time: Some(600.0), every_ms: 1000 })
+            Some(UsLive { ult: Some((500_000, 590_000)), hero_damage: Some(12_345), game_time: Some(600.0), every_ms: 1000, low_health: Some(18), up: Some((4, 5)) })
         );
         // An older reader's view, without it, still reads.
         let old: MemoryView = serde_json::from_str(r#"{"attached":true}"#).unwrap();

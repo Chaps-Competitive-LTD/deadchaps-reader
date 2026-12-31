@@ -123,6 +123,7 @@ mod tests {
             hero_damage: None,
             own: None,
             statue_buffs: None,
+            health: None,
             hero_build: None,
         }
     }

@@ -1,5 +1,9 @@
 # DeadChaps reader
 
+## 1.0.33
+
+- The reader reads your own health, so auto clips can tell a close kill from an easy one. It also counts how many players on each team are alive, as the game's own top bar shows. No other player's health leaves the reader.
+
 ## 1.0.32
 
 - The reader finds your match's mode every time it is there to find. Leftovers from earlier matches could use up the search first, and then the mode stayed unknown for the whole match.
