@@ -1,5 +1,12 @@
 # DeadChaps reader
 
+## 1.0.34
+
+- The Lobby tab loads again in matches where it stayed on the hideout. The game can keep leftover player records in memory from outside the match, and the reader took them for the people around you, so it stopped looking for your match.
+- Much less processor use while a match loads, in the hideout and above all while spectating. The reader now asks the game's own list of players first, and only searches the game's memory when that list cannot answer.
+- Your lobby can show sooner as a match loads.
+- While spectating, letting the camera fly free no longer drops the match you are watching.
+
 ## 1.0.33
 
 - The reader reads your own health, so auto clips can tell a close kill from an easy one. It also counts how many players on each team are alive, as the game's own top bar shows. No other player's health leaves the reader.

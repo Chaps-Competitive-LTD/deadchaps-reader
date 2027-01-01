@@ -18,17 +18,16 @@
 //! for ours in the objectives thread (`Shared::watched`), which dates the
 //! rift and the buffs by them.
 
-use super::damage_watch::image;
+use super::world::World;
 use super::{Playing, STATE_IN_PROGRESS, Shared, below_normal_priority, lock, rejuv_claim};
-use crate::entities::{self, Entity, Names};
+use crate::entities::Entity;
 use crate::game_process::game_pid;
 use crate::players::{self, MatchPlayer, Offsets};
 use crate::process::GameProcess;
 use crate::rules;
 use crate::view::Objectives;
 use crate::watching::{
-    self, CONTROLLER, OBSERVER_OWNER_AT, OBSERVER_PAWN, OBSERVER_SERVICES_AT, RULES_AT, RULES_PROXY, TARGET_BYTES, TARGET_FROM,
-    Watching,
+    self, OBSERVER_OWNER_AT, OBSERVER_PAWN, OBSERVER_SERVICES_AT, TARGET_BYTES, TARGET_FROM, Watching,
 };
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -40,9 +39,6 @@ use tracing::info;
 pub type OnWatching = Arc<dyn Fn(Option<Watching>) + Send + Sync + 'static>;
 
 const EVERY: Duration = Duration::from_secs(1);
-/// How long to wait before looking in client.dll for the entity system
-/// again when it was not found (the game still starting).
-const SYSTEM_RETRY: Duration = Duration::from_secs(10);
 
 /// One player object as read now, with its hero pawn's handle.
 struct Seat {
@@ -54,9 +50,7 @@ struct Seat {
 struct Watch {
     pid: u32,
     process: GameProcess,
-    system: Option<usize>,
-    system_looked: Option<Instant>,
-    names: Names,
+    world: World,
     /// The followed player's game time, and when it first read so.
     game_time: Option<(f32, Instant)>,
     /// The rejuvenator credits held at the last read, and the clock it was
@@ -72,9 +66,7 @@ impl Watch {
         Some(Self {
             pid,
             process,
-            system: None,
-            system_looked: None,
-            names: Names::default(),
+            world: World::new("Spectating"),
             game_time: None,
             rejuv: (None, None),
             followed: None,
@@ -90,46 +82,28 @@ impl Watch {
         (self.read_bytes(at, &mut b) == 8).then(|| usize::try_from(u64::from_le_bytes(b)).ok()).flatten().filter(|&p| p >= 0x10000)
     }
 
-    /// The game's entities now, the entity system found again when it no
-    /// longer reads as one.
-    fn entities(&mut self) -> Vec<Entity> {
+    /// The pawn the spectator's camera follows, of the observer pawns the
+    /// one whose observer object follows someone, and the game time. With
+    /// the camera following nobody, the game time alone, from any of them.
+    fn followed_pawn(&mut self, all: &[Entity]) -> (Option<u32>, Option<f32>) {
         let read = |a: usize, b: &mut [u8]| self.process.read(a, b);
-        if let Some(system) = self.system
-            && !entities::is_system(&read, system)
-        {
-            info!("Spectating: the entity system at {system:#x} no longer reads as one; looking for it again");
-            self.system = None;
-            self.names = Names::default();
-        }
-        if self.system.is_none() && self.system_looked.is_none_or(|at| at.elapsed() >= SYSTEM_RETRY) {
-            self.system_looked = Some(Instant::now());
-            let started = Instant::now();
-            if let Some(client) = self.process.module("client.dll") {
-                let img = image(&self.process, client);
-                let read = |a: usize, b: &mut [u8]| self.process.read(a, b);
-                self.system = entities::find_system(&img, &read);
-                match self.system {
-                    Some(s) => info!("Spectating: the entity system found at {s:#x} in {} ms", started.elapsed().as_millis()),
-                    None => info!("Spectating: no entity system in client.dll yet"),
-                }
-            }
-        }
-        let read = |a: usize, b: &mut [u8]| self.process.read(a, b);
-        self.system.map(|s| entities::walk(&read, s)).unwrap_or_default()
-    }
-
-    /// The pawn the spectator's camera follows, and the game time: of the
-    /// observer pawns, the one whose observer object follows someone.
-    fn followed_pawn(&mut self, all: &[Entity]) -> Option<(u32, Option<f32>)> {
-        let read = |a: usize, b: &mut [u8]| self.process.read(a, b);
-        let observers: Vec<usize> = self.names.named(&read, all, OBSERVER_PAWN).iter().map(|e| e.at).collect();
-        observers.into_iter().find_map(|pawn| {
-            let services = self.word(pawn + OBSERVER_SERVICES_AT)?;
+        let observers: Vec<usize> = self.world.names.named(&read, all, OBSERVER_PAWN).iter().map(|e| e.at).collect();
+        let mut any_time = None;
+        for pawn in observers {
+            let Some(services) = self.word(pawn + OBSERVER_SERVICES_AT) else {
+                continue;
+            };
             let mut words = [0_u8; TARGET_BYTES];
-            (self.read_bytes(services + TARGET_FROM, &mut words) == TARGET_BYTES).then_some(())?;
-            let followed = watching::followed(&words)?;
-            Some((followed, self.observer_time(services, pawn)))
-        })
+            if self.read_bytes(services + TARGET_FROM, &mut words) != TARGET_BYTES {
+                continue;
+            }
+            let time = self.observer_time(services, pawn);
+            if let Some(followed) = watching::followed(&words) {
+                return (Some(followed), time);
+            }
+            any_time = any_time.or(time);
+        }
+        (None, any_time)
     }
 
     /// The game time on the observer object's owner, else on its pawn
@@ -146,33 +120,17 @@ impl Watch {
 
     fn seats(&mut self, all: &[Entity], ours: u32) -> Vec<Seat> {
         let read = |a: usize, b: &mut [u8]| self.process.read(a, b);
-        let controllers: Vec<usize> = self.names.named(&read, all, CONTROLLER).iter().map(|e| e.at).collect();
-        let mut buf = vec![0_u8; players::OBJECT_BYTES];
-        controllers
+        self.world
+            .players(&read, all, ours)
             .into_iter()
-            .filter_map(|at| {
-                if self.read_bytes(at, &mut buf) < players::OBJECT_BYTES {
-                    return None;
-                }
-                let player = players::player_at(&buf, 0, Offsets::CURRENT, ours)?;
-                Some(Seat { at, pawn: players::hero_pawn_handle(read, at), player })
-            })
+            .map(|(at, player)| Seat { at, pawn: players::hero_pawn_handle(read, at), player })
             .collect()
     }
 
     /// The rules object of a match in progress, with its rules.
     fn rules_now(&mut self, all: &[Entity]) -> Option<(usize, rules::Rules)> {
         let read = |a: usize, b: &mut [u8]| self.process.read(a, b);
-        let proxies: Vec<usize> = self.names.named(&read, all, RULES_PROXY).iter().map(|e| e.at).collect();
-        let mut obj = [0_u8; rules::READ_BYTES];
-        proxies.into_iter().find_map(|proxy| {
-            let at = self.word(proxy + RULES_AT)?;
-            (self.read_bytes(at, &mut obj) == obj.len())
-                .then(|| rules::parse(&obj))
-                .flatten()
-                .filter(|r| r.state == STATE_IN_PROGRESS)
-                .map(|r| (at, r))
-        })
+        self.world.rules(&read, all).filter(|(_, r)| r.state == STATE_IN_PROGRESS)
     }
 
     fn objectives(&mut self, at: usize, r: rules::Rules, game_time: f32) -> Objectives {
@@ -202,15 +160,18 @@ impl Watch {
 
     /// The match watched now, if one is; also keeps `Shared::watched`.
     fn read(&mut self, shared: &Shared, ours: u32) -> Option<Watching> {
-        let all = self.entities();
-        let (pawn, game_time) = self.followed_pawn(&all)?;
+        let all = self.world.entities(&self.process);
+        let (pawn, game_time) = self.followed_pawn(&all);
+        if pawn.is_none() && self.followed.is_none() {
+            return None;
+        }
         let seats = self.seats(&all, ours);
         let players_now: Vec<MatchPlayer> = seats.iter().map(|s| s.player.clone()).collect();
         if watching::seated(&players_now) {
             return None;
         }
         let pairs: Vec<(MatchPlayer, Option<u32>)> = seats.iter().map(|s| (s.player.clone(), s.pawn)).collect();
-        let followed = watching::watched(&pairs, pawn).cloned()?;
+        let followed = watching::read_by(&pairs, pawn, self.followed).cloned()?;
         let read = |a: usize, b: &mut [u8]| self.process.read(a, b);
         let mut seated: Vec<MatchPlayer> = seats
             .iter()

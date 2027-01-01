@@ -830,13 +830,19 @@ const RULES_RETRY_EVERY: Duration = Duration::from_secs(300);
 /// A match's first pass can come before the object exists, or the object
 /// can move, and in a match the scheduled passes are 30 minutes apart, so
 /// without these tries the timers could be missing for most of the match.
+///
+/// Not while the entity list answers and has given the rules object before
+/// (`by_list`): then no object in the list is no match on (a party's hideout
+/// seats its players too), and a pass finds none either.
 fn rules_pass_wanted(
     seated_for: Option<Duration>,
     held: bool,
     tries: u32,
     since_pass: Option<Duration>,
+    by_list: bool,
 ) -> bool {
-    seated_for.is_some_and(|s| s >= RULES_FIRST_AFTER)
+    !by_list
+        && seated_for.is_some_and(|s| s >= RULES_FIRST_AFTER)
         && !held
         && (tries < RULES_TRIES || since_pass.is_none_or(|gap| gap >= RULES_RETRY_EVERY))
 }
@@ -906,6 +912,35 @@ fn settling_pass_wanted(attached_for: Duration, seen_us: bool) -> bool {
 fn players_pass_still_wanted(wanted: bool, loading_owed: bool, swept: bool, us_read: bool, missing: usize) -> bool {
     wanted && (loading_owed || !(swept && us_read && missing == 0))
 }
+
+/// Whether the game's entity list ([`world`]) answers for the players, so
+/// nothing is swept and no pass is asked for to find them: it has read our
+/// player in this game (`read_us`), or a match is being watched, which seats
+/// us nowhere. A world still loading holds no player object at all, so the
+/// list is believed while it reads nothing too. Until it has read our player
+/// once the sweeps and passes run as they always did, so a game update that
+/// moves what the list reads costs searches, never the players.
+///
+/// Eight minutes of a player's log on 31 Dec 2026, going from match to match
+/// as a spectator: 33 sweeps of about 5 GB, 66 s of CPU, most of them
+/// reading twelve players and looking on for a seat of ours. Across that log
+/// and a week of another PC's, one sweep read an account not seen before
+/// while the list was down, as the next world was loading.
+fn list_answers(read_us: bool, watching: bool) -> bool {
+    read_us || watching
+}
+
+/// Whether the players' thread asks the entity list this turn: a lobby not
+/// fully read, a pass wanted for players, or no rules object held. In a
+/// fully read match the objects are re-read where they are.
+fn list_wanted(full_match: bool, want_for_players: bool, rules_held: bool) -> bool {
+    !full_match || want_for_players || !rules_held
+}
+
+/// How soon the next turn comes while the list answers and a lobby is about
+/// to be seated with nobody read yet: a look costs about a millisecond, so
+/// it need not wait a loop.
+const LIST_EVERY: Duration = Duration::from_secs(1);
 
 /// How long after the last sign of players coming the reader keeps sweeping
 /// for them (see `seating_sweeps`).
@@ -2143,6 +2178,12 @@ fn run(
     // it since (see `settling_pass_wanted`).
     let mut attached_at = Instant::now();
     let mut seen_us = false;
+    // The game's entity list, and whether it has read our player in this
+    // game (`list_answers`).
+    let mut world = world::World::new("Game memory");
+    let mut list_read_us = false;
+    // Whether it has ever given the rules object, in this game or one before.
+    let mut list_read_rules = false;
     // The game's rules object, from the last pass that found one.
     let mut rules_at: Option<usize> = None;
     // Passes this match that looked for the rules object and missed it.
@@ -2297,6 +2338,8 @@ fn run(
                     last_pass = None;
                     attached_at = Instant::now();
                     seen_us = false;
+                    world = world::World::new("Game memory");
+                    list_read_us = false;
                     rules_at = None;
                     // A game opened mid match, or still starting: its
                     // players are swept for until they turn up.
@@ -2341,7 +2384,31 @@ fn run(
             (in_match, in_match && missing_seats(&v.match_players) == 0)
         };
         let players_before = sought(&lock(&shared.view).match_players);
+        // The game's own list first: what it answers needs no search.
+        let listed = our_account
+            .filter(|_| list_wanted(full_match, want_for_players, rules_at.is_some()))
+            .and_then(|account| world.look(process, account));
+        let watching_now = lock(&shared.watched).is_some();
+        let us_listed = listed.as_ref().is_some_and(|l| l.players.iter().any(|(_, p)| p.is_us));
+        if us_listed && !list_read_us {
+            list_read_us = true;
+            info!("Game memory: our player read through the game's entity list: no more sweeps for players in this game");
+        }
+        let by_list = list_answers(list_read_us, watching_now);
+        // The world's own rules object, over one held from an earlier world
+        // that still reads.
+        if let Some(at) = listed.as_ref().and_then(|l| l.rules)
+            && rules_at != Some(at)
+        {
+            info!("Game memory: rules object found through the entity list (the timers' source)");
+            rules_at = Some(at);
+            list_read_rules = true;
+        }
+        if by_list && !loading_owed {
+            want_for_players = false;
+        }
         let sweeping = our_account.is_some()
+            && !by_list
             && seating_sweeps(seating_from.map(|at| at.elapsed()), players_before, seated_short);
         // A pass for players that no longer waits does the looking itself:
         // no sweep runs beside it.
@@ -2548,8 +2615,9 @@ fn run(
                 if rules_at.is_none() {
                     info!("Game memory: rules object found (the timers' source)");
                 }
-                rules_at = Some(*at);
-            } else if in_match {
+                // A search can come first on a finished match's.
+                rules_at = rules_at.filter(|_| by_list).or(Some(*at));
+            } else if in_match && !(by_list && rules_at.is_some()) {
                 if ram_only && !ram_missed {
                     ram_missed = true;
                     info!("Game memory: a pass of only what is in RAM missed the rules object; this match's next passes read everything");
@@ -2636,12 +2704,8 @@ fn run(
             if was_queueing != queueing {
                 // A queue popping means players and a lobby object to find
                 // (the sweeps look first); one starting, a hideout to read
-                // again.
-                if queue_stopped(was_queueing, queueing) {
-                    want_for_players = true;
-                } else {
-                    want_pass = true;
-                }
+                // again. The entity list answers for both where it reads.
+                want_for_players = true;
                 pass_reason = "the queue changed";
                 info!("Game memory: queueing {queueing} (Steam rich presence)");
             }
@@ -2725,11 +2789,7 @@ fn run(
                     }
                 });
                 if was_queueing != queueing {
-                    if queue_stopped(was_queueing, queueing) {
-                        want_for_players = true;
-                    } else {
-                        want_pass = true;
-                    }
+                    want_for_players = true;
                     pass_reason = "the queue changed";
                     // Logged here too: the kept pieces usually see the queue
                     // pop before a pass does.
@@ -2751,6 +2811,7 @@ fn run(
         let follow_up = follow_up_due(follow_up_at, turn_at, sweeping);
         if !pass_ran
             && !players_pass_asked
+            && !by_list
             && let Some(account) = our_account
             && (follow_up
                 || sweep_due(
@@ -2812,6 +2873,20 @@ fn run(
         if follow_up_at.is_some_and(|at| turn_at >= at) {
             follow_up_at = None;
         }
+        // The list read every player object of the world the game has loaded,
+        // and nothing else, so its players stand over a pass's finds as well:
+        // memory also holds records shaped like players that are in no world.
+        // On 1 Jan 2027, nine of them, ours among them at team 1 with no
+        // hero, were read as the hideout for as long as the game ran, and the
+        // match that followed was never looked for. While no world is loaded
+        // only the spots the list gave are read, as between passes. A match
+        // watched is the spectating thread's: ours is no seat in it.
+        let mut from_list = false;
+        if by_list {
+            let now = if pass_ran { our_account.and_then(|a| world.look(process, a)) } else { listed };
+            from_list = watching_now || now.is_some();
+            found.players = now.filter(|_| !watching_now).map(|l| l.players).unwrap_or_default();
+        }
 
         // Friends' rich presence: the records a pass found, read again every
         // `PRESENCE_EVERY`. Only a record seen changing is believed.
@@ -2848,7 +2923,7 @@ fn run(
         if pass_ran {
             last_in_pieces = (0, false);
         }
-        if !(pass_ran || sweep_ran) || found.players.is_empty() {
+        if !from_list && (!(pass_ran || sweep_ran) || found.players.is_empty()) {
             let in_pieces = std::mem::take(&mut found.players);
             // Logged when it changes, at most once between passes.
             let held = (in_pieces.len(), in_pieces.iter().any(|(_, p)| p.is_us));
@@ -3156,6 +3231,7 @@ fn run(
             rules_at.is_some(),
             rules_tries,
             last_pass.map(|at| at.elapsed()),
+            by_list && list_read_rules,
         ) {
             want_pass = true;
             pass_reason = "the timers' rules object not found yet";
@@ -3171,13 +3247,13 @@ fn run(
                 short_tries(short_spent)
             );
         }
-        if short_pass_wanted(seated, missing, short_tries(short_spent)) {
+        if !by_list && short_pass_wanted(seated, missing, short_tries(short_spent)) {
             // A pass for players: the sweeps go first while they run.
             want_for_players = true;
             pass_reason = "players missing from the lobby";
         }
         seated_short = seated && missing > 0 && short_spent < SHORT_TRIES * SWEEPS_PER_PASS;
-        if settling_pass_wanted(attached_at.elapsed(), seen_us) {
+        if !by_list && settling_pass_wanted(attached_at.elapsed(), seen_us) {
             want_for_players = true;
             pass_reason = "our player not found yet";
         }
@@ -3484,7 +3560,10 @@ fn run(
         let players_now = lock(&shared.view).match_players.len();
         at_once = our_account.is_some()
             && sweep_at_once(sign_now, players_now, sweep_ran || pass_ran, last_whole_took);
-        let rest = next_turn_in(at_once, follow_up_at, Instant::now());
+        let mut rest = next_turn_in(at_once, follow_up_at, Instant::now());
+        if by_list && players_now == 0 && !watching_now && seating_from.is_some_and(|at| at.elapsed() < SEATING_FOR) {
+            rest = rest.min(LIST_EVERY);
+        }
         if !quick {
             shared.wait(rest);
             continue;
@@ -3529,6 +3608,7 @@ mod damage_watch;
 mod perf_watch;
 mod spectate_watch;
 mod structures_watch;
+mod world;
 pub use damage_watch::OnDamage;
 pub use perf_watch::OnPerf;
 pub use spectate_watch::OnWatching;
@@ -3601,6 +3681,18 @@ mod tests {
         let second = first + reply_pass_rest_at(Some(secs(67)), Speed::Balanced);
         assert!(second < REPLY_FOR, "a second look inside the window: {second:?}");
         assert!(reply_pass_wanted(Some((152_322_122, second)), &[], false, false));
+    }
+
+    #[test]
+    fn the_list_answers_once_it_has_read_us_or_a_match_is_watched() {
+        assert!(!list_answers(false, false), "a list that never read us is not believed: the sweeps run");
+        assert!(list_answers(true, false));
+        assert!(list_answers(false, true), "a match watched seats us nowhere");
+        // asked while anything is missing, never in a match fully read
+        assert!(!list_wanted(true, false, true));
+        assert!(list_wanted(false, false, true));
+        assert!(list_wanted(true, true, true));
+        assert!(list_wanted(true, false, false));
     }
 
     #[test]
@@ -3839,17 +3931,18 @@ mod tests {
         assert_eq!(ending_match(None, None, None), None);
         let last = Some(secs(40));
         const SEATED: Duration = Duration::from_secs(60);
-        assert!(rules_pass_wanted(Some(SEATED), false, 0, last), "seated, no timers yet");
-        assert!(rules_pass_wanted(Some(SEATED), false, RULES_TRIES - 1, last), "one try left");
-        assert!(!rules_pass_wanted(Some(SEATED), false, RULES_TRIES, last), "out of quick tries: no storm if it never turns up");
+        assert!(rules_pass_wanted(Some(SEATED), false, 0, last, false), "seated, no timers yet");
+        assert!(rules_pass_wanted(Some(SEATED), false, RULES_TRIES - 1, last, false), "one try left");
+        assert!(!rules_pass_wanted(Some(SEATED), false, RULES_TRIES, last, false), "out of quick tries: no storm if it never turns up");
         assert!(
-            rules_pass_wanted(Some(SEATED), false, RULES_TRIES + 3, Some(RULES_RETRY_EVERY)),
+            rules_pass_wanted(Some(SEATED), false, RULES_TRIES + 3, Some(RULES_RETRY_EVERY), false),
             "but looked for again every five minutes for the rest of the match"
         );
-        assert!(!rules_pass_wanted(Some(SEATED), true, 0, last), "already held");
-        assert!(!rules_pass_wanted(None, false, 0, last), "not seated: the hideout or a menu");
-        assert!(!rules_pass_wanted(Some(secs(6)), false, 0, last), "seated 6 s: too soon, it is often not there yet");
-        assert!(rules_pass_wanted(Some(RULES_FIRST_AFTER), false, 0, last), "seated 25 s");
+        assert!(!rules_pass_wanted(Some(SEATED), true, 0, last, false), "already held");
+        assert!(!rules_pass_wanted(Some(SEATED), false, 0, last, true), "the list would give it: no match on");
+        assert!(!rules_pass_wanted(None, false, 0, last, false), "not seated: the hideout or a menu");
+        assert!(!rules_pass_wanted(Some(secs(6)), false, 0, last, false), "seated 6 s: too soon, it is often not there yet");
+        assert!(rules_pass_wanted(Some(RULES_FIRST_AFTER), false, 0, last, false), "seated 25 s");
         assert!(settling_pass_wanted(secs(8), false), "the main menu, nobody read yet");
         assert!(settling_pass_wanted(secs(599), false), "still looking");
         assert!(!settling_pass_wanted(secs(600), false), "gave up: the idle passes take over");

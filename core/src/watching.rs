@@ -91,6 +91,18 @@ pub fn watched(players: &[(MatchPlayer, Option<u32>)], pawn: u32) -> Option<&Mat
     players.iter().find(|(p, h)| *h == Some(pawn) && !p.is_us).map(|(p, _)| p)
 }
 
+/// The player a spectated match is read by: the one the camera follows, or,
+/// while it follows nobody (flying free, or between two players), the one it
+/// followed `last`, for as long as they are seated in the world loaded. A
+/// camera free for one read used to end the match watched, which emptied the
+/// overlay and began its graphs again (31 Dec 2026).
+pub fn read_by(players: &[(MatchPlayer, Option<u32>)], pawn: Option<u32>, last: Option<u32>) -> Option<&MatchPlayer> {
+    match pawn {
+        Some(pawn) => watched(players, pawn),
+        None => players.iter().map(|(p, _)| p).find(|p| Some(p.account_id) == last && !p.is_us),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +170,18 @@ mod tests {
         assert_eq!(watched(&players, 0x20).map(|p| p.account_id), Some(2));
         assert_eq!(watched(&players, 0x10), None);
         assert_eq!(watched(&players, 0x30), None);
+    }
+
+    #[test]
+    fn a_free_camera_keeps_the_player_it_last_followed() {
+        let players = vec![(player(2, false, 3, Some(4)), Some(0x20)), (player(3, false, 9, Some(6)), Some(0x30))];
+        let by = |pawn, last| read_by(&players, pawn, last).map(|p| p.account_id);
+        assert_eq!(by(Some(0x30), Some(2)), Some(3), "the camera's own player first");
+        assert_eq!(by(None, Some(2)), Some(2));
+        assert_eq!(by(None, None), None, "nobody followed yet");
+        assert_eq!(by(None, Some(9)), None, "not in the world loaded now");
+        assert_eq!(read_by(&[], None, Some(2)), None, "no world loaded");
+        assert_eq!(read_by(&[(player(2, true, 3, None), None)], None, Some(2)), None, "never ours");
     }
 
     #[test]
